@@ -40,6 +40,7 @@ services:
     image: nginx:1.27-alpine
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./web:/usr/share/nginx/html:ro   # Web版の端末クライアント
     ports:
       - "8080:80"   # PCのブラウザから見る用（社内の範囲外なので社外扱いになる）
     networks:

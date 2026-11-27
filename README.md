@@ -10,6 +10,7 @@
 - [x] 1. 最小構成：ログインしてDB1を読み書きできるAPI
 - [x] 2. 端末の鍵認証（公開鍵の登録＋チャレンジレスポンス）
 - [x] 3. アカウントの権限管理＋接続元IPで社内/社外を判定してDB2の権限を切り替え。DB2の閲覧は画像で返す
+- [x] 3.5 Web版の端末クライアント（スマホのブラウザを端末として使える）
 - [ ] 4. 社外からDB2を編集するための申請・承認フロー（監査ログはステップ3で基盤を作成済み）
 - [ ] 5. 発展：レプリケーション / WireGuard / Grafana
 
@@ -17,7 +18,7 @@
 
 ```
   [社内ネットワーク office 172.30.1.0/24]        [社外ネットワーク outside 172.30.2.0/24]
-        端末（office コンテナ）                          端末（remote コンテナ）
+        端末（office コンテナ）                    端末（remote コンテナ / ブラウザ・スマホ）
                   \                                       /
                    \                                     /
                     └──────────▶  nginx  ◀──────────────┘   ← 入口はここだけ
@@ -64,7 +65,7 @@
 | 認証サーバー（API） | Python 3.12 / FastAPI |
 | 端末の鍵 | Ed25519（`cryptography` ライブラリ） |
 | 画像化 | Pillow ＋ IPAゴシック |
-| クライアント | Python製CLI（コンテナで実行） |
+| クライアント | Python製CLI（コンテナで実行）／ Web版（素のHTML/JS・WebCrypto） |
 | DB | PostgreSQL 16 × 2 |
 | 実行環境 | Docker Compose（Windows 11 + WSL2 Ubuntu） |
 
@@ -131,6 +132,20 @@ docker compose run --rm -e DEVICE=bob remote doc-edit 1 a b # 403 で拒否さ�
 
 コマンドの一覧は `docker compose run --rm office` で表示される。
 
+### 6. Web版クライアント（ブラウザ・スマホ）
+
+ブラウザで http://localhost:8080/ を開くと、Web版の端末クライアントが使える（PCのブラウザは社外扱い）。
+鍵の作成 → 公開鍵の登録 → ログイン → DB1/DB2の操作 → 権限管理まで、画面から操作できる。
+
+スマホから試すときは、Cloudflare の一時トンネルで公開する。**トンネルは必ず社外ネットワーク側に置く**（社内側に置くと、インターネットからのアクセスがすべて社内扱いになってしまう）。
+
+```bash
+docker run -d --name demo-tunnel --network device-auth_outside \
+  cloudflare/cloudflared:2024.12.2 tunnel --no-autoupdate --url http://nginx:80
+docker logs demo-tunnel 2>&1 | grep trycloudflare.com   # 表示されたURLの /app/ をスマホで開く
+docker rm -f demo-tunnel                                  # 確認が終わったら必ず止める
+```
+
 ### 停止・リセット
 ```bash
 docker compose down        # 停止（データは残る）
@@ -193,6 +208,14 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 - APIはDB2に、閲覧用（SELECTだけ）と書き込み用の**別々のDBユーザー**で接続する。閲覧の処理にバグがあっても、DBの側で書き込みが拒否される
 - 画像のレスポンスには `Cache-Control: no-store` を付けて、途中やブラウザにキャッシュを残さない
 
+### Web版クライアント
+- 鍵はブラウザの WebCrypto で Ed25519 を作り、**取り出し不可（`extractable: false`）**で IndexedDB に保存する。JavaScriptからでも秘密鍵の中身は読めず、署名に使うことしかできない
+- トークンはタブを閉じると消える `sessionStorage` に置く
+- 画面とAPIを同じnginxから配信しているので、CORSの設定が不要（別オリジンに許可を出さずに済む）
+- 画面には CSP（`default-src 'self'` など）を付け、同じサーバーのファイル以外は読み込まない。外部スクリプトの混入（XSS）や、他のサイトへの埋め込みを防ぐ
+- 機密画像は長押し保存や選択をしにくくしている。ただしスクショは防げないので、透かしで追跡する前提
+- nginx の `absolute_redirect off`：付けないと `/` → `/app/` のリダイレクトでポート番号が落ちたり、https が http になったりした
+
 ### 監査ログ
 - 端末登録・ログイン（成功/失敗）・権限の付与/剥奪・DB2へのアクセス（許可/拒否）を、誰が・どの端末で・どこから・何をして・結果どうだったか、で記録する
 - 業務の処理とは別のDB接続で書くので、処理が失敗しても「拒否された」という記録は残る
@@ -215,6 +238,14 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | 管理者が自分の `admin` を外す | 400 |
 | `db2_editor` を剥奪 → 次の操作 | 403（再ログインなしで即反映） |
 | DB2 の閲覧用DBユーザーで DELETE | DB が拒否（permission denied） |
+
+### Web版クライアント
+| ケース | 結果 |
+|---|---|
+| ブラウザと同じ WebCrypto で鍵作成 → 登録 → ログイン → DB2画像取得（PC・トンネル経由の両方） | 成功 |
+| 作った秘密鍵を取り出そうとする | ブロックされる |
+| スマホ（トンネル経由）からログイン | 社外と判定され、パスワードを求められる。DB2は画像での閲覧のみ |
+| 画面のレスポンス | CSP などのセキュリティヘッダーが付いている |
 
 <details><summary>ステップ2のテスト</summary>
 

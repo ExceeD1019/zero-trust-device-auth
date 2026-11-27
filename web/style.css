@@ -1,0 +1,113 @@
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --text: #1d2330;
+  --muted: #5d6677;
+  --border: #d9dde4;
+  --accent: #2f6fde;
+  --danger: #c93c3c;
+  --office: #1e8a4c;
+  --outside: #c46a12;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171c;
+    --card: #1d2128;
+    --text: #e6e9ef;
+    --muted: #9aa3b2;
+    --border: #2f3540;
+    --accent: #6a9cf2;
+    --danger: #e26a6a;
+    --office: #45c07a;
+    --outside: #e79a4a;
+  }
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+  line-height: 1.6;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+}
+h1 { font-size: 1.1rem; margin: 0; }
+h2 { font-size: 1.05rem; margin: 0 0 8px; }
+h3 { font-size: 1rem; margin: 20px 0 8px; }
+main { max-width: 640px; margin: 0 auto; padding: 16px; }
+section { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.hint { color: var(--muted); font-size: 0.9rem; margin: 0 0 12px; }
+
+label { display: block; margin: 0 0 12px; font-size: 0.9rem; color: var(--muted); }
+input, textarea, select {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 16px; /* iPhoneで入力時に拡大されないように */
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+button {
+  padding: 10px 16px;
+  font: inherit;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.5; }
+button.secondary { color: var(--accent); background: transparent; border: 1px solid var(--accent); }
+button.danger { background: var(--danger); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.row input { width: 8em; margin: 0; }
+
+.badge { padding: 2px 10px; border-radius: 999px; font-size: 0.85rem; font-weight: 700; color: #fff; }
+.badge.office { background: var(--office); }
+.badge.outside { background: var(--outside); }
+
+.message { padding: 10px 12px; border-radius: 8px; margin: 0 0 12px; background: var(--card); border: 1px solid var(--border); }
+.message.error { border-color: var(--danger); color: var(--danger); }
+
+.tabs { display: flex; gap: 4px; margin: -4px 0 16px; overflow-x: auto; }
+.tabs button { flex: 1 0 auto; color: var(--muted); background: transparent; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 10px; }
+.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0 0 16px; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; word-break: break-all; }
+
+.list { list-style: none; padding: 0; margin: 12px 0 0; }
+.list li { padding: 10px 0; border-top: 1px solid var(--border); }
+.list .meta { color: var(--muted); font-size: 0.8rem; }
+
+/* 機密画像：長押し保存・選択・ドラッグをしにくくする（完全な対策ではない。透かしで追跡する前提） */
+.viewer img {
+  display: block;
+  max-width: 100%;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.danger-zone { margin-top: 20px; color: var(--muted); font-size: 0.9rem; }
+.danger-zone summary { cursor: pointer; }
