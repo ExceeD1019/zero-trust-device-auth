@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+# 端末の秘密鍵（ステップ2以降）
+*.key
+keys/
+
+client/out/

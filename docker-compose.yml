@@ -1,0 +1,117 @@
+# ステップ3: nginx + API + DB1 + DB2、社内/社外の2ネットワーク
+# フォルダ名が日本語だとプロジェクト名を自動で決められないので明示する
+name: device-auth
+
+# ネットワーク構成
+#   office   (172.30.1.0/24) … 社内LANのつもり。端末に割り当てるのは .128〜 の範囲だけ
+#   outside  (172.30.2.0/24) … 社外（インターネット側）のつもり
+#   backend  (172.30.0.0/24) … nginx・API・DBだけが入る裏側。外部への通信も不可
+networks:
+  office:
+    ipam:
+      config:
+        - subnet: 172.30.1.0/24
+          ip_range: 172.30.1.128/25
+          # ゲートウェイ（PCからの通信の出入口）を社内の範囲の外に固定する。
+          # 指定しないと Docker が 172.30.1.128 に置き、PCからのアクセスが「社内」扱いになってしまう
+          gateway: 172.30.1.1
+  outside:
+    ipam:
+      config:
+        - subnet: 172.30.2.0/24
+  backend:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+x-client: &client
+  build: ./client
+  profiles: ["tools"]
+  environment:
+    API_URL: http://nginx
+  volumes:
+    - ./client/keys:/keys   # 秘密鍵はここ（Gitには上げない）
+    - ./client/out:/out     # DB2の閲覧画像の保存先
+
+services:
+  # 入口。社内・社外どちらのネットワークからも届き、APIへ中継する
+  nginx:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8080:80"   # PCのブラウザから見る用（社内の範囲外なので社外扱いになる）
+    networks:
+      office:
+      outside:
+      backend:
+        ipv4_address: 172.30.0.10
+    depends_on:
+      - api
+
+  api:
+    build: ./api
+    environment:
+      DB1_DSN: postgresql://app:${DB1_PASSWORD}@db1:5432/business
+      DB2_READER_DSN: postgresql://app_reader:${DB2_READER_PASSWORD}@db2:5432/confidential
+      DB2_WRITER_DSN: postgresql://app_writer:${DB2_WRITER_PASSWORD}@db2:5432/confidential
+      TOKEN_TTL_MINUTES: "30"
+      TRUSTED_PROXY: 172.30.0.10            # この相手から来たときだけ X-Real-IP を信用する
+      INTERNAL_NETWORKS: 172.30.1.128/25    # 社内として扱うIPの範囲
+    networks: [backend]                     # APIには nginx 経由でしか届かない
+    depends_on:
+      db1:
+        condition: service_healthy
+      db2:
+        condition: service_healthy
+
+  db1:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${DB1_PASSWORD}
+      POSTGRES_DB: business
+    volumes:
+      - ./db/db1/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - db1-data:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d business"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  db2:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: owner
+      POSTGRES_PASSWORD: ${DB2_PASSWORD}
+      POSTGRES_DB: confidential
+      DB2_READER_PASSWORD: ${DB2_READER_PASSWORD}
+      DB2_WRITER_PASSWORD: ${DB2_WRITER_PASSWORD}
+    volumes:
+      - ./db/db2/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+      - db2-data:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U owner -d confidential"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # 端末役のクライアント。常駐させず、コマンドのたびに起動する
+  #   社内から: docker compose run --rm office <コマンド>
+  #   社外から: docker compose run --rm remote <コマンド>
+  # 同じ client/keys を使うので「同じ端末を社内に持ち込む／社外に持ち出す」を再現できる
+  office:
+    <<: *client
+    networks: [office]
+
+  remote:
+    <<: *client
+    networks: [outside]
+
+volumes:
+  db1-data:
+  db2-data:

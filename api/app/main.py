@@ -1,0 +1,386 @@
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from pydantic import BaseModel
+
+from .audit import audit
+from .db import connect_db1, connect_db2_reader, connect_db2_writer
+from .network import OFFICE, OUTSIDE, network_of
+from .render import render_png
+from .security import (
+    challenge_message,
+    new_token,
+    parse_public_key,
+    verify_password,
+    verify_signature,
+)
+
+TOKEN_TTL = timedelta(minutes=int(os.environ.get("TOKEN_TTL_MINUTES", "30")))
+CHALLENGE_TTL = timedelta(seconds=60)
+ROLES = {"admin", "db2_editor"}
+
+app = FastAPI(title="Device Auth Portfolio - Step 3")
+
+AUTH_FAILED = HTTPException(status_code=401, detail="authentication failed")
+
+
+class DeviceRegisterRequest(BaseModel):
+    username: str
+    password: str
+    device_name: str
+    public_key: str  # PEM
+
+
+class ChallengeRequest(BaseModel):
+    username: str
+    device_id: int
+
+
+class VerifyRequest(BaseModel):
+    challenge_id: str
+    signature: str  # base64
+    password: str | None = None
+
+
+class NoteIn(BaseModel):
+    title: str
+    body: str
+
+
+class DocIn(BaseModel):
+    title: str
+    body: str
+
+
+# ---------------------------------------------------------------- 認証まわり
+
+def check_password(conn, username: str, password: str) -> dict:
+    user = conn.execute(
+        "SELECT id, password_hash FROM users WHERE username = %s", (username,)
+    ).fetchone()
+    # ユーザーがいない場合もパスワード違いの場合も同じエラーにする（存在確認をさせない）
+    if user is None or not verify_password(password, user["password_hash"]):
+        raise AUTH_FAILED
+    return user
+
+
+def password_required(network: str) -> bool:
+    """リスクベース認証：社内なら端末の鍵だけ、社外なら鍵＋パスワード。"""
+    return network != OFFICE
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/devices", status_code=201)
+def register_device(req: DeviceRegisterRequest, request: Request):
+    """端末の公開鍵を登録する。本人確認のためパスワードが必要。"""
+    ip, network = network_of(request)
+    try:
+        parse_public_key(req.public_key)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    with connect_db1() as conn:
+        user = check_password(conn, req.username, req.password)
+        exists = conn.execute(
+            "SELECT 1 FROM devices WHERE user_id = %s AND name = %s", (user["id"], req.device_name)
+        ).fetchone()
+        if exists:
+            raise HTTPException(status_code=409, detail="device name already registered")
+        device = conn.execute(
+            "INSERT INTO devices (user_id, name, public_key) VALUES (%s, %s, %s) RETURNING id",
+            (user["id"], req.device_name, req.public_key),
+        ).fetchone()
+    audit(ip=ip, network=network, username=req.username, device_id=device["id"],
+          action="device.register", target=req.device_name, result="allowed")
+    return {"device_id": device["id"]}
+
+
+@app.post("/auth/challenge")
+def create_challenge(req: ChallengeRequest, request: Request):
+    """ログイン1段目：使い捨てのランダム値（nonce）を発行する。"""
+    _, network = network_of(request)
+    with connect_db1() as conn:
+        device = conn.execute(
+            """SELECT d.id FROM devices d JOIN users u ON u.id = d.user_id
+               WHERE u.username = %s AND d.id = %s AND d.revoked_at IS NULL""",
+            (req.username, req.device_id),
+        ).fetchone()
+        if device is None:
+            raise AUTH_FAILED
+        challenge_id = secrets.token_urlsafe(16)
+        nonce = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO challenges (id, device_id, nonce, expires_at) VALUES (%s, %s, %s, %s)",
+            (challenge_id, device["id"], nonce, datetime.now(timezone.utc) + CHALLENGE_TTL),
+        )
+    return {
+        "challenge_id": challenge_id,
+        "nonce": nonce,
+        "network": network,
+        "password_required": password_required(network),
+    }
+
+
+@app.post("/auth/verify")
+def verify_challenge(req: VerifyRequest, request: Request):
+    """ログイン2段目：端末の署名（＋社外ならパスワード）を検証してトークンを出す。
+    ネットワークはこの時点で改めて判定する（challengeを社内で取って社外でverify、を防ぐ）。"""
+    ip, network = network_of(request)
+    with connect_db1() as conn:
+        # 期限内・未使用のチャレンジを「使用済み」にしながら取り出す（同時に2回使われても1回しか通らない）
+        ch = conn.execute(
+            """UPDATE challenges c SET used_at = now()
+               FROM devices d JOIN users u ON u.id = d.user_id
+               WHERE c.id = %s AND c.device_id = d.id
+                 AND c.used_at IS NULL AND c.expires_at > now() AND d.revoked_at IS NULL
+               RETURNING c.id, c.nonce, d.id AS device_id, d.public_key,
+                         u.id AS user_id, u.username""",
+            (req.challenge_id,),
+        ).fetchone()
+        conn.commit()  # 以降で失敗しても「使用済み」は取り消さない（総当たり・使い回し対策）
+
+        def fail(reason: str):
+            audit(ip=ip, network=network, action="login", target=reason, result="failed",
+                  username=ch["username"] if ch else None,
+                  device_id=ch["device_id"] if ch else None)
+            raise AUTH_FAILED
+
+        if ch is None:
+            fail("invalid_challenge")
+        if not verify_signature(ch["public_key"], challenge_message(ch["id"], ch["nonce"]), req.signature):
+            fail("bad_signature")
+        password_verified = False
+        if password_required(network):
+            if req.password is None:
+                fail("password_missing")
+            try:
+                check_password(conn, ch["username"], req.password)
+            except HTTPException:
+                fail("bad_password")
+            password_verified = True
+
+        token = new_token()
+        expires_at = datetime.now(timezone.utc) + TOKEN_TTL
+        conn.execute(
+            """INSERT INTO sessions (token, user_id, device_id, password_verified, expires_at)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (token, ch["user_id"], ch["device_id"], password_verified, expires_at),
+        )
+    audit(ip=ip, network=network, username=ch["username"], device_id=ch["device_id"],
+          action="login", target="key+password" if password_verified else "key_only",
+          result="allowed")
+    return {"token": token, "expires_at": expires_at.isoformat(), "network": network}
+
+
+def current_user(request: Request, authorization: str = Header(default="")) -> dict:
+    """毎リクエストでトークン・端末・ネットワークを検証する（ゼロトラスト）。
+    ・トークンを発行した端末が失効していたら無効
+    ・社内で鍵だけでログインしたトークンを社外で使おうとしたら、パスワード付きで再ログインを求める
+    ・権限とネットワークはログイン時ではなく、毎回その時点の値を使う"""
+    ip, network = network_of(request)
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(status_code=401, detail="missing bearer token")
+    with connect_db1() as conn:
+        user = conn.execute(
+            """SELECT u.id, u.username, s.device_id, s.password_verified FROM sessions s
+               JOIN users u ON u.id = s.user_id
+               JOIN devices d ON d.id = s.device_id
+               WHERE s.token = %s AND s.expires_at > now() AND d.revoked_at IS NULL""",
+            (token,),
+        ).fetchone()
+        if user is None:
+            raise HTTPException(status_code=401, detail="invalid or expired token")
+        roles = conn.execute(
+            "SELECT role FROM user_roles WHERE user_id = %s", (user["id"],)
+        ).fetchall()
+    if network == OUTSIDE and not user["password_verified"]:
+        audit(ip=ip, network=network, username=user["username"], device_id=user["device_id"],
+              action="session.use", target="key_only_token_outside", result="denied")
+        raise HTTPException(status_code=401, detail="re-login with password required outside the office")
+    user["roles"] = sorted(r["role"] for r in roles)
+    user["ip"] = ip
+    user["network"] = network
+    return user
+
+
+def log(user: dict, action: str, result: str, target: str | None = None) -> None:
+    audit(ip=user["ip"], network=user["network"], username=user["username"],
+          device_id=user["device_id"], action=action, target=target, result=result)
+
+
+def can_edit_db2(user: dict) -> bool:
+    """DB2を編集（文字のまま取得も含む）できるのは、db2_editor 権限あり＋社内のときだけ。"""
+    return "db2_editor" in user["roles"] and user["network"] == OFFICE
+
+
+@app.get("/me")
+def me(user: dict = Depends(current_user)):
+    return {
+        "username": user["username"],
+        "device_id": user["device_id"],
+        "roles": user["roles"],
+        "ip": user["ip"],
+        "network": user["network"],
+        "db2": "read_write" if can_edit_db2(user) else "view_as_image",
+    }
+
+
+# ---------------------------------------------------------------- 権限管理（管理者のみ）
+
+def require_admin(user: dict = Depends(current_user)) -> dict:
+    if "admin" not in user["roles"]:
+        log(user, "admin.access", "denied")
+        raise HTTPException(status_code=403, detail="admin role required")
+    return user
+
+
+@app.get("/admin/users")
+def list_users(admin: dict = Depends(require_admin)):
+    with connect_db1() as conn:
+        return conn.execute(
+            """SELECT u.username, COALESCE(array_agg(r.role ORDER BY r.role)
+                        FILTER (WHERE r.role IS NOT NULL), '{}') AS roles
+               FROM users u LEFT JOIN user_roles r ON r.user_id = u.id
+               GROUP BY u.id ORDER BY u.id"""
+        ).fetchall()
+
+
+@app.put("/admin/users/{username}/roles/{role}")
+def grant_role(username: str, role: str, admin: dict = Depends(require_admin)):
+    if role not in ROLES:
+        raise HTTPException(status_code=400, detail=f"unknown role (choose from {sorted(ROLES)})")
+    with connect_db1() as conn:
+        target = conn.execute("SELECT id FROM users WHERE username = %s", (username,)).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        conn.execute(
+            """INSERT INTO user_roles (user_id, role, granted_by) VALUES (%s, %s, %s)
+               ON CONFLICT DO NOTHING""",
+            (target["id"], role, admin["username"]),
+        )
+    log(admin, "role.grant", "allowed", f"{username}:{role}")
+    return {"username": username, "granted": role}
+
+
+@app.delete("/admin/users/{username}/roles/{role}")
+def revoke_role(username: str, role: str, admin: dict = Depends(require_admin)):
+    if username == admin["username"] and role == "admin":
+        # 自分の管理者権限を外すと、誰も管理できなくなる恐れがあるので禁止
+        raise HTTPException(status_code=400, detail="cannot revoke your own admin role")
+    with connect_db1() as conn:
+        deleted = conn.execute(
+            """DELETE FROM user_roles r USING users u
+               WHERE r.user_id = u.id AND u.username = %s AND r.role = %s""",
+            (username, role),
+        ).rowcount
+    if not deleted:
+        raise HTTPException(status_code=404, detail="role not assigned")
+    log(admin, "role.revoke", "allowed", f"{username}:{role}")
+    return {"username": username, "revoked": role}
+
+
+# ---------------------------------------------------------------- DB1（一般業務）
+
+@app.get("/db1/notes")
+def list_notes(user: dict = Depends(current_user)):
+    with connect_db1() as conn:
+        return conn.execute(
+            """SELECT n.id, n.title, n.body, u.username AS created_by, n.created_at
+               FROM notes n JOIN users u ON u.id = n.created_by ORDER BY n.id"""
+        ).fetchall()
+
+
+@app.post("/db1/notes", status_code=201)
+def create_note(note: NoteIn, user: dict = Depends(current_user)):
+    with connect_db1() as conn:
+        return conn.execute(
+            "INSERT INTO notes (title, body, created_by) VALUES (%s, %s, %s) RETURNING id, title, body",
+            (note.title, note.body, user["id"]),
+        ).fetchone()
+
+
+# ---------------------------------------------------------------- DB2（機密）
+
+def png_response(data: bytes) -> Response:
+    # 途中のキャッシュやブラウザに残さない
+    return Response(content=data, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/db2/docs")
+def view_doc_list(user: dict = Depends(current_user)):
+    """機密文書の一覧を画像で返す（タイトルも機密扱い）。"""
+    with connect_db2_reader() as conn:
+        docs = conn.execute("SELECT id, title FROM confidential_docs ORDER BY id").fetchall()
+    log(user, "db2.list", "allowed")
+    lines = [f"#{d['id']}  {d['title']}" for d in docs] or ["（文書はまだありません）"]
+    return png_response(render_png("機密文書一覧", lines, user["username"]))
+
+
+@app.get("/db2/docs/{doc_id}")
+def view_doc(doc_id: int, user: dict = Depends(current_user)):
+    """機密文書1件を画像で返す。誰でも（権限・ネットワークに関係なく）閲覧は可能。"""
+    with connect_db2_reader() as conn:
+        doc = conn.execute(
+            "SELECT id, title, body, updated_by, updated_at FROM confidential_docs WHERE id = %s",
+            (doc_id,),
+        ).fetchone()
+    if doc is None:
+        raise HTTPException(status_code=404, detail="not found")
+    log(user, "db2.view", "allowed", f"doc:{doc_id}")
+    lines = [doc["body"], "", f"最終更新: {doc['updated_by']}  {doc['updated_at']:%Y-%m-%d %H:%M}"]
+    return png_response(render_png(f"#{doc['id']} {doc['title']}", lines, user["username"]))
+
+
+def require_db2_editor(user: dict = Depends(current_user)) -> dict:
+    if not can_edit_db2(user):
+        log(user, "db2.edit_access", "denied")
+        if "db2_editor" in user["roles"]:
+            # 権限はあるが社外にいる → ステップ4で「申請→承認」を作る
+            raise HTTPException(status_code=403, detail="editing DB2 from outside the office requires an approved request")
+        raise HTTPException(status_code=403, detail="db2_editor role required")
+    return user
+
+
+@app.get("/db2/docs/{doc_id}/raw")
+def get_doc_raw(doc_id: int, user: dict = Depends(require_db2_editor)):
+    """編集用に文字のまま返す。db2_editor＋社内のときだけ。"""
+    with connect_db2_reader() as conn:
+        doc = conn.execute(
+            "SELECT id, title, body, updated_by, updated_at FROM confidential_docs WHERE id = %s",
+            (doc_id,),
+        ).fetchone()
+    if doc is None:
+        raise HTTPException(status_code=404, detail="not found")
+    log(user, "db2.raw", "allowed", f"doc:{doc_id}")
+    return doc
+
+
+@app.post("/db2/docs", status_code=201)
+def create_doc(doc: DocIn, user: dict = Depends(require_db2_editor)):
+    with connect_db2_writer() as conn:
+        row = conn.execute(
+            "INSERT INTO confidential_docs (title, body, updated_by) VALUES (%s, %s, %s) RETURNING id",
+            (doc.title, doc.body, user["username"]),
+        ).fetchone()
+    log(user, "db2.create", "allowed", f"doc:{row['id']}")
+    return {"id": row["id"]}
+
+
+@app.put("/db2/docs/{doc_id}")
+def update_doc(doc_id: int, doc: DocIn, user: dict = Depends(require_db2_editor)):
+    with connect_db2_writer() as conn:
+        updated = conn.execute(
+            """UPDATE confidential_docs SET title = %s, body = %s, updated_by = %s, updated_at = now()
+               WHERE id = %s""",
+            (doc.title, doc.body, user["username"], doc_id),
+        ).rowcount
+    if not updated:
+        raise HTTPException(status_code=404, detail="not found")
+    log(user, "db2.update", "allowed", f"doc:{doc_id}")
+    return {"id": doc_id}

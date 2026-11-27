@@ -1,0 +1,212 @@
+"""端末側のCLI。鍵の生成・端末登録・ログイン・DB1/DB2の操作・権限管理を行う。
+
+秘密鍵と端末情報は /keys/<端末名>/（ホストの client/keys/<端末名>/）に保存する。秘密鍵はサーバーへ送らない。
+どの端末として動くかは環境変数 DEVICE で選ぶ（例: -e DEVICE=bob-laptop）。省略時は "default"。
+
+使い方:
+  keygen                         端末の鍵ペアを作る
+  register <username> <端末名>    公開鍵をサーバーに登録する
+  login                          鍵で署名してログインする（社外ならパスワードも聞かれる）
+  me                             自分の権限・接続元ネットワークを表示
+
+  notes                          DB1の業務メモ一覧
+  add-note <タイトル> <本文>       DB1に業務メモを追加
+
+  docs                           DB2の文書一覧を画像で取得（/out に保存）
+  doc <id>                       DB2の文書を画像で取得（/out に保存）
+  doc-raw <id>                   DB2の文書を文字で取得（db2_editor＋社内のみ）
+  doc-add <タイトル> <本文>        DB2に文書を追加（db2_editor＋社内のみ）
+  doc-edit <id> <タイトル> <本文>  DB2の文書を編集（db2_editor＋社内のみ）
+
+  users                          ユーザーと権限の一覧（admin のみ）
+  grant <username> <role>        権限を付与（admin のみ）
+  revoke <username> <role>       権限を剥奪（admin のみ）
+"""
+import base64
+import getpass
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+API_URL = os.environ.get("API_URL", "http://nginx")
+DEVICE = os.environ.get("DEVICE", "default")
+KEY_DIR = Path(os.environ.get("KEY_DIR", "/keys")) / DEVICE
+OUT_DIR = Path(os.environ.get("OUT_DIR", "/out"))
+PRIVATE_KEY = KEY_DIR / "device.key"
+DEVICE_INFO = KEY_DIR / "device.json"
+SESSION = KEY_DIR / "session.json"
+
+
+def call(method: str, path: str, body: dict | None = None, token: str | None = None,
+         raw: bool = False):
+    req = urllib.request.Request(API_URL + path, method=method)
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    data = json.dumps(body).encode() if body is not None else None
+    try:
+        with urllib.request.urlopen(req, data) as res:
+            content = res.read()
+            return content if raw else json.loads(content)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"error {e.code}: {e.read().decode()}")
+
+
+def show(obj) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+
+
+def load_json(path: Path) -> dict:
+    if not path.exists():
+        sys.exit(f"[{DEVICE}] {path.name} がありません。先に keygen / register / login を実行してください")
+    return json.loads(path.read_text())
+
+
+def token() -> str:
+    return load_json(SESSION)["token"]
+
+
+# ------------------------------------------------------------ 鍵・登録・ログイン
+
+def cmd_keygen() -> None:
+    if PRIVATE_KEY.exists():
+        sys.exit(f"[{DEVICE}] 鍵はすでにあります（作り直す場合は client/keys/{DEVICE}/ を消してください）")
+    KEY_DIR.mkdir(parents=True, exist_ok=True)
+    key = Ed25519PrivateKey.generate()
+    PRIVATE_KEY.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    PRIVATE_KEY.chmod(0o600)  # 持ち主以外は読めないようにする
+    print(f"[{DEVICE}] 鍵ペアを作成しました")
+
+
+def load_private_key() -> Ed25519PrivateKey:
+    if not PRIVATE_KEY.exists():
+        sys.exit(f"[{DEVICE}] 秘密鍵がありません。先に keygen を実行してください")
+    return serialization.load_pem_private_key(PRIVATE_KEY.read_bytes(), password=None)
+
+
+def cmd_register(username: str, device_name: str) -> None:
+    public_pem = load_private_key().public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    ).decode()
+    password = getpass.getpass("password: ")
+    res = call("POST", "/devices", {
+        "username": username, "password": password,
+        "device_name": device_name, "public_key": public_pem,
+    })
+    DEVICE_INFO.write_text(json.dumps({"username": username, "device_id": res["device_id"]}))
+    print(f"[{DEVICE}] 端末を登録しました (device_id={res['device_id']})")
+
+
+def cmd_login() -> None:
+    info = load_json(DEVICE_INFO)
+    ch = call("POST", "/auth/challenge", {"username": info["username"], "device_id": info["device_id"]})
+    # サーバーと同じ形式のメッセージに署名する（security.challenge_message と対応）
+    message = f"device-auth-v1|{ch['challenge_id']}|{ch['nonce']}".encode()
+    signature = base64.b64encode(load_private_key().sign(message)).decode()
+    password = None
+    if ch["password_required"]:
+        print(f"接続元: {ch['network']} → パスワードも必要です")
+        password = getpass.getpass("password: ")
+    else:
+        print(f"接続元: {ch['network']} → 端末の鍵だけでログインします")
+    res = call("POST", "/auth/verify", {
+        "challenge_id": ch["challenge_id"], "signature": signature, "password": password,
+    })
+    SESSION.write_text(json.dumps(res))
+    SESSION.chmod(0o600)
+    print(f"[{DEVICE}] ログインしました（有効期限 {res['expires_at']}）")
+
+
+def cmd_me() -> None:
+    show(call("GET", "/me", token=token()))
+
+
+# ------------------------------------------------------------ DB1
+
+def cmd_notes() -> None:
+    show(call("GET", "/db1/notes", token=token()))
+
+
+def cmd_add_note(title: str, body: str) -> None:
+    show(call("POST", "/db1/notes", {"title": title, "body": body}, token=token()))
+
+
+# ------------------------------------------------------------ DB2
+
+def save_image(name: str, data: bytes) -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUT_DIR / f"{DEVICE}-{name}.png"
+    path.write_bytes(data)
+    print(f"画像を保存しました: client/out/{path.name}")
+
+
+def cmd_docs() -> None:
+    save_image("docs", call("GET", "/db2/docs", token=token(), raw=True))
+
+
+def cmd_doc(doc_id: str) -> None:
+    save_image(f"doc{doc_id}", call("GET", f"/db2/docs/{doc_id}", token=token(), raw=True))
+
+
+def cmd_doc_raw(doc_id: str) -> None:
+    show(call("GET", f"/db2/docs/{doc_id}/raw", token=token()))
+
+
+def cmd_doc_add(title: str, body: str) -> None:
+    show(call("POST", "/db2/docs", {"title": title, "body": body}, token=token()))
+
+
+def cmd_doc_edit(doc_id: str, title: str, body: str) -> None:
+    show(call("PUT", f"/db2/docs/{doc_id}", {"title": title, "body": body}, token=token()))
+
+
+# ------------------------------------------------------------ 権限管理
+
+def cmd_users() -> None:
+    show(call("GET", "/admin/users", token=token()))
+
+
+def cmd_grant(username: str, role: str) -> None:
+    show(call("PUT", f"/admin/users/{username}/roles/{role}", token=token()))
+
+
+def cmd_revoke(username: str, role: str) -> None:
+    show(call("DELETE", f"/admin/users/{username}/roles/{role}", token=token()))
+
+
+COMMANDS = {
+    "keygen": (cmd_keygen, 0),
+    "register": (cmd_register, 2),
+    "login": (cmd_login, 0),
+    "me": (cmd_me, 0),
+    "notes": (cmd_notes, 0),
+    "add-note": (cmd_add_note, 2),
+    "docs": (cmd_docs, 0),
+    "doc": (cmd_doc, 1),
+    "doc-raw": (cmd_doc_raw, 1),
+    "doc-add": (cmd_doc_add, 2),
+    "doc-edit": (cmd_doc_edit, 3),
+    "users": (cmd_users, 0),
+    "grant": (cmd_grant, 2),
+    "revoke": (cmd_revoke, 2),
+}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.exit(__doc__)
+    func, nargs = COMMANDS[sys.argv[1]]
+    if len(sys.argv) - 2 != nargs:
+        sys.exit(__doc__)
+    func(*sys.argv[2:])
