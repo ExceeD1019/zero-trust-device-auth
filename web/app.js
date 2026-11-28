@@ -241,13 +241,50 @@ function renderMe() {
     dl.append(dt, dd);
   }
 
+  const isEditor = me.roles.includes("db2_editor");
+  const permits = me.permits || [];
   $("tab-admin-btn").hidden = !me.roles.includes("admin");
-  $("db2-edit").hidden = me.db2 !== "read_write";
+  $("db2-request").hidden = !(isEditor && me.network === "outside");
+  $("db2-edit").hidden = !(me.db2 === "read_write" || permits.length);
+
   let rule;
   if (me.db2 === "read_write") rule = "db2_editor 権限があり社内から接続しているので、閲覧と編集ができます。";
-  else if (me.roles.includes("db2_editor")) rule = "db2_editor 権限はありますが、社外からの接続なので閲覧（画像）のみです。社外からの編集は申請と承認が必要です（ステップ4で実装予定）。";
+  else if (isEditor) rule = "db2_editor 権限はありますが、社外からの接続なので基本は閲覧（画像）のみです。編集したいときは下のフォームで申請し、承認されると期間限定で編集できます。";
   else rule = "db2_editor 権限がないので、閲覧（画像）のみです。";
   $("db2-rule").textContent = rule;
+
+  $("db2-edit-hint").textContent = me.db2 === "read_write"
+    ? "社内の db2_editor なので、すべての文書を編集・新規作成できます。"
+    : "承認済みの文書だけ編集できます（新規作成は社内からのみ）：" +
+      permits.map((p) => `#${p.doc_id}（${fmtTime(p.expires_at)} まで）`).join("、");
+}
+
+function fmtTime(iso) {
+  return iso ? new Date(iso).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+}
+
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+const STATUS_LABEL = { pending: "承認待ち", approved: "承認済み", rejected: "却下", revoked: "取り消し", expired: "期限切れ" };
+
+// 申請1件ぶりの表示（自分の申請一覧・管理者の一覧で共通）
+function requestItem(r) {
+  const li = el("li");
+  const head = el("div");
+  head.append(el("span", `status ${r.status}`, STATUS_LABEL[r.status] ?? r.status),
+    ` 申請#${r.id}　文書#${r.doc_id}　${r.requester}（${r.device}）`);
+  li.append(head, el("div", "", r.reason));
+  const meta = [`申請 ${fmtTime(r.created_at)}`];
+  if (r.decided_by) meta.push(`${r.decided_by} が処理 ${fmtTime(r.decided_at)}`);
+  if (r.comment) meta.push(`コメント：${r.comment}`);
+  if (r.status === "approved") meta.push(`${fmtTime(r.expires_at)} まで有効`);
+  li.append(el("div", "meta", meta.join(" ／ ")));
+  return li;
 }
 
 // DB1
@@ -296,14 +333,15 @@ $("btn-doc").addEventListener("click", () => run(async () => {
 }));
 
 // DB2（編集）
-$("btn-doc-raw").addEventListener("click", () => run(async () => {
+async function loadRaw() {
   const form = $("doc-form");
   const id = form.elements.id.value;
   if (!id) throw new Error("文書番号を入れてください");
   const doc = await api("GET", `/db2/docs/${encodeURIComponent(id)}/raw`);
   form.elements.title.value = doc.title;
   form.elements.body.value = doc.body;
-}));
+}
+$("btn-doc-raw").addEventListener("click", () => run(loadRaw));
 $("doc-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
   run(async () => {
@@ -318,6 +356,102 @@ $("doc-form").addEventListener("submit", (ev) => {
     await showImage(`/db2/docs/${res.id}`);
   });
 });
+
+// 編集申請（申請する側）
+async function loadMyRequests() {
+  const list = await api("GET", "/db2/requests");
+  me = await api("GET", "/me");  // 承認されていれば編集欄を出すため、許可の状態も取り直す
+  renderMe();
+  const ul = $("my-requests");
+  ul.replaceChildren();
+  for (const r of list) {
+    const li = requestItem(r);
+    if (r.status === "approved") {
+      const actions = el("div", "actions");
+      const btn = el("button", "", "この文書を編集する");
+      btn.type = "button";
+      btn.addEventListener("click", () => run(async () => {
+        $("doc-form").elements.id.value = r.doc_id;
+        await loadRaw();
+        $("doc-form").scrollIntoView({ behavior: "smooth" });
+      }));
+      actions.append(btn);
+      li.append(actions);
+    }
+    ul.append(li);
+  }
+  if (!list.length) ul.textContent = "申請はまだありません";
+}
+$("btn-my-requests").addEventListener("click", () => run(loadMyRequests));
+$("request-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  run(async () => {
+    const f = new FormData(ev.target);
+    const res = await api("POST", "/db2/requests", { doc_id: Number(f.get("doc_id")), reason: f.get("reason") });
+    ev.target.reset();
+    showMessage(`申請#${res.request_id} を送りました。管理者の承認を待ってください。`);
+    await loadMyRequests();
+  });
+});
+
+// 編集申請（管理者側）
+async function loadRequests() {
+  const list = await api("GET", "/admin/requests");
+  const ul = $("requests");
+  ul.replaceChildren();
+  for (const r of list) {
+    const li = requestItem(r);
+    const own = r.requester === me.username;
+    const actions = el("div", "actions");
+    const addAction = (label, cls, path, done) => {
+      const btn = el("button", cls, label);
+      btn.type = "button";
+      btn.addEventListener("click", () => run(async () => {
+        const comment = prompt(`${label}：コメント（任意）`);
+        if (comment === null) return;  // キャンセル
+        await api("POST", `/admin/requests/${r.id}/${path}`, { comment: comment || null });
+        showMessage(`申請#${r.id} を${done}しました`);
+        await loadRequests();
+        await loadAudit();
+      }));
+      actions.append(btn);
+    };
+    if (r.status === "pending" && !own) {
+      addAction("承認", "", "approve", "承認");
+      addAction("却下", "danger", "reject", "却下");
+    }
+    if (r.status === "approved" && !own) addAction("許可を取り消す", "danger", "revoke", "取り消し");
+    if (own && (r.status === "pending" || r.status === "approved")) {
+      actions.append(el("span", "meta", "自分の申請なので処理できません"));
+    }
+    if (actions.childElementCount) li.append(actions);
+    ul.append(li);
+  }
+  if (!list.length) ul.textContent = "申請はありません";
+}
+$("btn-requests").addEventListener("click", () => run(loadRequests));
+
+// 監査ログ
+async function loadAudit() {
+  const logs = await api("GET", "/admin/audit-logs?limit=50");
+  const ul = $("audit");
+  ul.replaceChildren();
+  for (const l of logs) {
+    const time = new Date(l.at).toLocaleTimeString();
+    const net = l.network === "office" ? "社内" : "社外";
+    ul.append(el("li", l.result, `${time}　${l.username ?? "-"}（${net}）　${l.action}　${l.result}　${l.target ?? ""}`));
+  }
+}
+$("btn-audit").addEventListener("click", () => run(loadAudit));
+
+// タブを開いたときに一覧を読み込む
+for (const btn of document.querySelectorAll(".tabs button")) {
+  btn.addEventListener("click", () => {
+    if (btn.dataset.tab === "tab-db2" && !$("db2-request").hidden) run(loadMyRequests);
+    if (btn.dataset.tab === "tab-admin") run(async () => { await loadUsers(); await loadRequests(); await loadAudit(); });
+    if (btn.dataset.tab === "tab-db1") run(loadNotes);
+  });
+}
 
 // 管理
 async function loadUsers() {

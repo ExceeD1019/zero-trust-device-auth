@@ -2,8 +2,8 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
 
 from .audit import audit
 from .db import connect_db1, connect_db2_reader, connect_db2_writer
@@ -19,9 +19,10 @@ from .security import (
 
 TOKEN_TTL = timedelta(minutes=int(os.environ.get("TOKEN_TTL_MINUTES", "30")))
 CHALLENGE_TTL = timedelta(seconds=60)
+PERMIT_TTL = timedelta(minutes=int(os.environ.get("PERMIT_TTL_MINUTES", "30")))
 ROLES = {"admin", "db2_editor"}
 
-app = FastAPI(title="Device Auth Portfolio - Step 3")
+app = FastAPI(title="Device Auth Portfolio - Step 4")
 
 AUTH_FAILED = HTTPException(status_code=401, detail="authentication failed")
 
@@ -52,6 +53,15 @@ class NoteIn(BaseModel):
 class DocIn(BaseModel):
     title: str
     body: str
+
+
+class EditRequestIn(BaseModel):
+    doc_id: int
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class DecisionIn(BaseModel):
+    comment: str | None = Field(default=None, max_length=500)
 
 
 # ---------------------------------------------------------------- 認証まわり
@@ -219,6 +229,21 @@ def can_edit_db2(user: dict) -> bool:
     return "db2_editor" in user["roles"] and user["network"] == OFFICE
 
 
+def active_permits(user: dict) -> list[dict]:
+    """このユーザー・この端末で、いま有効な編集許可（承認済み・期限内）。
+    db2_editor 権限を外されていたら、承認済みでも無効。"""
+    if "db2_editor" not in user["roles"]:
+        return []
+    with connect_db1() as conn:
+        return conn.execute(
+            """SELECT id AS request_id, doc_id, expires_at FROM edit_requests
+               WHERE requester_id = %s AND device_id = %s
+                 AND status = 'approved' AND expires_at > now()
+               ORDER BY expires_at DESC""",
+            (user["id"], user["device_id"]),
+        ).fetchall()
+
+
 @app.get("/me")
 def me(user: dict = Depends(current_user)):
     return {
@@ -228,6 +253,7 @@ def me(user: dict = Depends(current_user)):
         "ip": user["ip"],
         "network": user["network"],
         "db2": "read_write" if can_edit_db2(user) else "view_as_image",
+        "permits": active_permits(user),
     }
 
 
@@ -273,16 +299,29 @@ def revoke_role(username: str, role: str, admin: dict = Depends(require_admin)):
     if username == admin["username"] and role == "admin":
         # 自分の管理者権限を外すと、誰も管理できなくなる恐れがあるので禁止
         raise HTTPException(status_code=400, detail="cannot revoke your own admin role")
+    closed = 0
     with connect_db1() as conn:
         deleted = conn.execute(
             """DELETE FROM user_roles r USING users u
                WHERE r.user_id = u.id AND u.username = %s AND r.role = %s""",
             (username, role),
         ).rowcount
-    if not deleted:
-        raise HTTPException(status_code=404, detail="role not assigned")
-    log(admin, "role.revoke", "allowed", f"{username}:{role}")
-    return {"username": username, "revoked": role}
+        if not deleted:
+            raise HTTPException(status_code=404, detail="role not assigned")
+        if role == "db2_editor":
+            # 編集権限を外したら、出ている許可と承認待ちの申請も閉じる。
+            # そうしないと、あとで権限を付け直したときに古い許可が期限内なら復活してしまう
+            closed = conn.execute(
+                """UPDATE edit_requests r
+                   SET status = CASE WHEN r.status = 'pending' THEN 'rejected' ELSE 'revoked' END,
+                       decided_by = %s, decided_at = now(), comment = 'db2_editor role revoked'
+                   FROM users u
+                   WHERE r.requester_id = u.id AND u.username = %s
+                     AND (r.status = 'pending' OR (r.status = 'approved' AND r.expires_at > now()))""",
+                (admin["username"], username),
+            ).rowcount
+    log(admin, "role.revoke", "allowed", f"{username}:{role}" + (f" (closed {closed} requests)" if closed else ""))
+    return {"username": username, "revoked": role, "closed_requests": closed}
 
 
 # ---------------------------------------------------------------- DB1（一般業務）
@@ -338,18 +377,36 @@ def view_doc(doc_id: int, user: dict = Depends(current_user)):
 
 
 def require_db2_editor(user: dict = Depends(current_user)) -> dict:
+    """文書の新規作成用。社内の db2_editor だけ（申請による許可は文書単位なので、新規作成には使えない）。"""
     if not can_edit_db2(user):
-        log(user, "db2.edit_access", "denied")
+        log(user, "db2.edit_access", "denied", "create")
         if "db2_editor" in user["roles"]:
-            # 権限はあるが社外にいる → ステップ4で「申請→承認」を作る
-            raise HTTPException(status_code=403, detail="editing DB2 from outside the office requires an approved request")
+            raise HTTPException(status_code=403, detail="creating DB2 documents is only allowed inside the office")
         raise HTTPException(status_code=403, detail="db2_editor role required")
     return user
 
 
+def edit_access(user: dict, doc_id: int) -> str:
+    """文書を編集（文字で取得も含む）してよいか判定し、許可の根拠を返す。
+    ・社内の db2_editor → "office"
+    ・社外の db2_editor で、この文書・この端末の承認済み申請が期限内 → "request:<id>"
+    それ以外は 403。"""
+    if can_edit_db2(user):
+        return "office"
+    if "db2_editor" not in user["roles"]:
+        log(user, "db2.edit_access", "denied", f"doc:{doc_id}")
+        raise HTTPException(status_code=403, detail="db2_editor role required")
+    for p in active_permits(user):
+        if p["doc_id"] == doc_id:
+            return f"request:{p['request_id']}"
+    log(user, "db2.edit_access", "denied", f"doc:{doc_id}")
+    raise HTTPException(status_code=403, detail="editing DB2 from outside the office requires an approved request")
+
+
 @app.get("/db2/docs/{doc_id}/raw")
-def get_doc_raw(doc_id: int, user: dict = Depends(require_db2_editor)):
-    """編集用に文字のまま返す。db2_editor＋社内のときだけ。"""
+def get_doc_raw(doc_id: int, user: dict = Depends(current_user)):
+    """編集用に文字のまま返す。社内の db2_editor か、承認済みの申請があるときだけ。"""
+    via = edit_access(user, doc_id)
     with connect_db2_reader() as conn:
         doc = conn.execute(
             "SELECT id, title, body, updated_by, updated_at FROM confidential_docs WHERE id = %s",
@@ -357,7 +414,7 @@ def get_doc_raw(doc_id: int, user: dict = Depends(require_db2_editor)):
         ).fetchone()
     if doc is None:
         raise HTTPException(status_code=404, detail="not found")
-    log(user, "db2.raw", "allowed", f"doc:{doc_id}")
+    log(user, "db2.raw", "allowed", f"doc:{doc_id} via {via}")
     return doc
 
 
@@ -373,7 +430,8 @@ def create_doc(doc: DocIn, user: dict = Depends(require_db2_editor)):
 
 
 @app.put("/db2/docs/{doc_id}")
-def update_doc(doc_id: int, doc: DocIn, user: dict = Depends(require_db2_editor)):
+def update_doc(doc_id: int, doc: DocIn, user: dict = Depends(current_user)):
+    via = edit_access(user, doc_id)
     with connect_db2_writer() as conn:
         updated = conn.execute(
             """UPDATE confidential_docs SET title = %s, body = %s, updated_by = %s, updated_at = now()
@@ -382,5 +440,124 @@ def update_doc(doc_id: int, doc: DocIn, user: dict = Depends(require_db2_editor)
         ).rowcount
     if not updated:
         raise HTTPException(status_code=404, detail="not found")
-    log(user, "db2.update", "allowed", f"doc:{doc_id}")
+    log(user, "db2.update", "allowed", f"doc:{doc_id} via {via}")
     return {"id": doc_id}
+
+
+# ---------------------------------------------------------------- 社外からの編集申請（JITアクセス）
+
+# 承認済みでも期限が過ぎたものは "expired" として見せる
+REQUEST_COLUMNS = """
+    r.id, u.username AS requester, d.name AS device, r.doc_id, r.reason,
+    CASE WHEN r.status = 'approved' AND r.expires_at <= now() THEN 'expired' ELSE r.status END AS status,
+    r.created_at, r.decided_by, r.decided_at, r.comment, r.expires_at
+"""
+REQUEST_FROM = "FROM edit_requests r JOIN users u ON u.id = r.requester_id JOIN devices d ON d.id = r.device_id"
+
+
+@app.post("/db2/requests", status_code=201)
+def create_edit_request(req: EditRequestIn, user: dict = Depends(current_user)):
+    """社外にいる db2_editor が、文書の編集許可を申請する。"""
+    if "db2_editor" not in user["roles"]:
+        log(user, "request.create", "denied", f"doc:{req.doc_id}")
+        raise HTTPException(status_code=403, detail="db2_editor role required")
+    if user["network"] == OFFICE:
+        raise HTTPException(status_code=400, detail="no request needed inside the office")
+    with connect_db2_reader() as conn:
+        if conn.execute("SELECT 1 FROM confidential_docs WHERE id = %s", (req.doc_id,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail="document not found")
+    with connect_db1() as conn:
+        dup = conn.execute(
+            """SELECT id FROM edit_requests
+               WHERE requester_id = %s AND device_id = %s AND doc_id = %s
+                 AND (status = 'pending' OR (status = 'approved' AND expires_at > now()))""",
+            (user["id"], user["device_id"], req.doc_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"request #{dup['id']} is already pending or active")
+        row = conn.execute(
+            """INSERT INTO edit_requests (requester_id, device_id, doc_id, reason)
+               VALUES (%s, %s, %s, %s) RETURNING id""",
+            (user["id"], user["device_id"], req.doc_id, req.reason),
+        ).fetchone()
+    log(user, "request.create", "allowed", f"request:{row['id']} doc:{req.doc_id}")
+    return {"request_id": row["id"], "status": "pending"}
+
+
+@app.get("/db2/requests")
+def list_my_requests(user: dict = Depends(current_user)):
+    with connect_db1() as conn:
+        return conn.execute(
+            f"SELECT {REQUEST_COLUMNS} {REQUEST_FROM} WHERE r.requester_id = %s ORDER BY r.id DESC LIMIT 50",
+            (user["id"],),
+        ).fetchall()
+
+
+@app.get("/admin/requests")
+def list_all_requests(admin: dict = Depends(require_admin)):
+    with connect_db1() as conn:
+        return conn.execute(
+            f"SELECT {REQUEST_COLUMNS} {REQUEST_FROM} ORDER BY r.id DESC LIMIT 100"
+        ).fetchall()
+
+
+def decide(request_id: int, admin: dict, *, from_status: str, to_status: str, action: str,
+           comment: str | None, set_expiry: bool = False) -> dict:
+    """申請の状態を変える（承認・却下・取り消しの共通処理）。"""
+    with connect_db1() as conn:
+        # FOR UPDATE：同じ申請を2人の管理者が同時に処理しても、片方しか通らない
+        row = conn.execute(
+            """SELECT id, requester_id, status, expires_at FROM edit_requests WHERE id = %s FOR UPDATE""",
+            (request_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="request not found")
+        if row["requester_id"] == admin["id"]:
+            # 職務分掌：自分の申請を自分で承認・却下・取り消しはできない
+            conn.rollback()
+            log(admin, action, "denied", f"request:{request_id} (own request)")
+            raise HTTPException(status_code=403, detail="you cannot decide your own request")
+        if row["status"] == "approved" and row["expires_at"] <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=409, detail="request has already expired")
+        if row["status"] != from_status:
+            raise HTTPException(status_code=409, detail=f"request is {row['status']}, not {from_status}")
+        expires_at = datetime.now(timezone.utc) + PERMIT_TTL if set_expiry else row["expires_at"]
+        conn.execute(
+            """UPDATE edit_requests
+               SET status = %s, decided_by = %s, decided_at = now(), comment = %s, expires_at = %s
+               WHERE id = %s""",
+            (to_status, admin["username"], comment, expires_at, request_id),
+        )
+    log(admin, action, "allowed", f"request:{request_id}")
+    return {"request_id": request_id, "status": to_status, "expires_at": expires_at}
+
+
+@app.post("/admin/requests/{request_id}/approve")
+def approve_request(request_id: int, body: DecisionIn, admin: dict = Depends(require_admin)):
+    return decide(request_id, admin, from_status="pending", to_status="approved",
+                  action="request.approve", comment=body.comment, set_expiry=True)
+
+
+@app.post("/admin/requests/{request_id}/reject")
+def reject_request(request_id: int, body: DecisionIn, admin: dict = Depends(require_admin)):
+    return decide(request_id, admin, from_status="pending", to_status="rejected",
+                  action="request.reject", comment=body.comment)
+
+
+@app.post("/admin/requests/{request_id}/revoke")
+def revoke_request(request_id: int, body: DecisionIn, admin: dict = Depends(require_admin)):
+    """承認済みの許可を期限前に取り消す。"""
+    return decide(request_id, admin, from_status="approved", to_status="revoked",
+                  action="request.revoke", comment=body.comment)
+
+
+# ---------------------------------------------------------------- 監査ログの閲覧（管理者のみ）
+
+@app.get("/admin/audit-logs")
+def list_audit_logs(limit: int = Query(default=100, ge=1, le=1000), admin: dict = Depends(require_admin)):
+    with connect_db1() as conn:
+        return conn.execute(
+            """SELECT id, at, username, device_id, ip, network, action, target, result
+               FROM audit_logs ORDER BY id DESC LIMIT %s""",
+            (limit,),
+        ).fetchall()

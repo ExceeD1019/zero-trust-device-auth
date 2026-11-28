@@ -109,5 +109,16 @@ button.danger { background: var(--danger); }
   -webkit-user-drag: none;
 }
 
+.section-gap { margin-top: 28px; }
+.list .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.list .actions button { padding: 6px 12px; font-size: 0.9rem; }
+.status { display: inline-block; padding: 0 8px; border-radius: 999px; font-size: 0.8rem; font-weight: 700; border: 1px solid currentColor; }
+.status.pending { color: var(--outside); }
+.status.approved { color: var(--office); }
+.status.rejected, .status.revoked { color: var(--danger); }
+.status.expired { color: var(--muted); }
+.audit li { font-size: 0.85rem; padding: 6px 0; }
+.audit .denied, .audit .failed { color: var(--danger); }
+
 .danger-zone { margin-top: 20px; color: var(--muted); font-size: 0.9rem; }
 .danger-zone summary { cursor: pointer; }

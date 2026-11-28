@@ -18,9 +18,17 @@
   doc-add <タイトル> <本文>        DB2に文書を追加（db2_editor＋社内のみ）
   doc-edit <id> <タイトル> <本文>  DB2の文書を編集（db2_editor＋社内のみ）
 
+  request <文書id> <理由>          社外からの編集許可を申請（db2_editor のみ）
+  my-requests                    自分の申請の一覧
+
   users                          ユーザーと権限の一覧（admin のみ）
   grant <username> <role>        権限を付与（admin のみ）
   revoke <username> <role>       権限を剥奪（admin のみ）
+  requests                       全員の申請の一覧（admin のみ）
+  approve <申請id> [コメント]      申請を承認（admin のみ・自分の申請は不可）
+  reject <申請id> [コメント]       申請を却下（admin のみ・自分の申請は不可）
+  revoke-permit <申請id>          承認済みの許可を取り消す（admin のみ）
+  audit [件数]                   監査ログ（admin のみ）
 """
 import base64
 import getpass
@@ -186,6 +194,38 @@ def cmd_revoke(username: str, role: str) -> None:
     show(call("DELETE", f"/admin/users/{username}/roles/{role}", token=token()))
 
 
+# ------------------------------------------------------------ 編集申請
+
+def cmd_request(doc_id: str, reason: str) -> None:
+    show(call("POST", "/db2/requests", {"doc_id": int(doc_id), "reason": reason}, token=token()))
+
+
+def cmd_my_requests() -> None:
+    show(call("GET", "/db2/requests", token=token()))
+
+
+def cmd_requests() -> None:
+    show(call("GET", "/admin/requests", token=token()))
+
+
+def cmd_approve(request_id: str, comment: str | None = None) -> None:
+    show(call("POST", f"/admin/requests/{request_id}/approve", {"comment": comment}, token=token()))
+
+
+def cmd_reject(request_id: str, comment: str | None = None) -> None:
+    show(call("POST", f"/admin/requests/{request_id}/reject", {"comment": comment}, token=token()))
+
+
+def cmd_revoke_permit(request_id: str) -> None:
+    show(call("POST", f"/admin/requests/{request_id}/revoke", {"comment": None}, token=token()))
+
+
+def cmd_audit(limit: str = "30") -> None:
+    for row in reversed(call("GET", f"/admin/audit-logs?limit={int(limit)}", token=token())):
+        print(f"{row['at'][11:19]} {row['username'] or '-':8} {row['network']:7} "
+              f"{row['action']:16} {row['result']:7} {row['target'] or ''}")
+
+
 COMMANDS = {
     "keygen": (cmd_keygen, 0),
     "register": (cmd_register, 2),
@@ -201,12 +241,20 @@ COMMANDS = {
     "users": (cmd_users, 0),
     "grant": (cmd_grant, 2),
     "revoke": (cmd_revoke, 2),
+    "request": (cmd_request, 2),
+    "my-requests": (cmd_my_requests, 0),
+    "requests": (cmd_requests, 0),
+    "approve": (cmd_approve, (1, 2)),
+    "reject": (cmd_reject, (1, 2)),
+    "revoke-permit": (cmd_revoke_permit, 1),
+    "audit": (cmd_audit, (0, 1)),
 }
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
         sys.exit(__doc__)
     func, nargs = COMMANDS[sys.argv[1]]
-    if len(sys.argv) - 2 != nargs:
+    lo, hi = nargs if isinstance(nargs, tuple) else (nargs, nargs)
+    if not lo <= len(sys.argv) - 2 <= hi:
         sys.exit(__doc__)
     func(*sys.argv[2:])

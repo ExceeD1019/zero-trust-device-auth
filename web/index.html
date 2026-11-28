@@ -89,8 +89,21 @@
         </div>
         <div class="viewer"><img id="doc-image" alt="機密文書の画像" hidden></div>
 
+        <div id="db2-request" hidden>
+          <h3>社外からの編集を申請する</h3>
+          <p class="hint">承認されると、その文書だけ・この端末だけ・期間限定で編集できるようになります。</p>
+          <form id="request-form">
+            <label>文書番号<input name="doc_id" type="number" min="1" inputmode="numeric" required></label>
+            <label>理由<textarea name="reason" rows="2" maxlength="500" required placeholder="例：取引先との打ち合わせ中に価格を修正する必要がある"></textarea></label>
+            <button type="submit">申請する</button>
+          </form>
+          <button id="btn-my-requests" type="button" class="secondary">自分の申請を更新</button>
+          <ul id="my-requests" class="list"></ul>
+        </div>
+
         <div id="db2-edit" hidden>
-          <h3>編集（db2_editor＋社内のみ）</h3>
+          <h3>編集</h3>
+          <p id="db2-edit-hint" class="hint"></p>
           <form id="doc-form">
             <label>文書番号（空なら新規作成）<input name="id" type="number" min="1" inputmode="numeric"></label>
             <button id="btn-doc-raw" type="button" class="secondary">この番号の文書を読み込む</button>
@@ -118,6 +131,15 @@
         </form>
         <button id="btn-users" type="button" class="secondary">一覧を更新</button>
         <ul id="users" class="list"></ul>
+
+        <h2 class="section-gap">編集申請</h2>
+        <p class="hint">自分の申請は承認・却下できません（職務分掌）。</p>
+        <button id="btn-requests" type="button" class="secondary">一覧を更新</button>
+        <ul id="requests" class="list"></ul>
+
+        <h2 class="section-gap">監査ログ（新しい順）</h2>
+        <button id="btn-audit" type="button" class="secondary">更新</button>
+        <ul id="audit" class="list audit"></ul>
       </div>
     </section>
   </main>

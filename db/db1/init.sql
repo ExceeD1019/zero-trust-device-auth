@@ -58,6 +58,22 @@ CREATE TABLE audit_logs (
     result    TEXT NOT NULL            -- allowed / denied / failed
 );
 
+-- 社外からDB2を編集するための申請（承認されると、その文書・その端末・期間限定で編集できる）
+CREATE TABLE edit_requests (
+    id           SERIAL PRIMARY KEY,
+    requester_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_id    INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,  -- 申請した端末でしか使えない
+    doc_id       INTEGER NOT NULL,     -- DB2の文書ID（別DBなので外部キーは張れない）
+    reason       TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'approved', 'rejected', 'revoked')),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_by   TEXT,
+    decided_at   TIMESTAMPTZ,
+    comment      TEXT,
+    expires_at   TIMESTAMPTZ           -- 承認時に設定。過ぎたら自動的に無効
+);
+
 -- 一般業務データの例：業務メモ
 CREATE TABLE notes (
     id         SERIAL PRIMARY KEY,
