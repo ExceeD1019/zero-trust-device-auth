@@ -59,11 +59,14 @@ def call(method: str, path: str, body: dict | None = None, token: str | None = N
         req.add_header("Authorization", f"Bearer {token}")
     data = json.dumps(body).encode() if body is not None else None
     try:
-        with urllib.request.urlopen(req, data) as res:
+        with urllib.request.urlopen(req, data, timeout=10) as res:
             content = res.read()
             return content if raw else json.loads(content)
     except urllib.error.HTTPError as e:
         sys.exit(f"error {e.code}: {e.read().decode()}")
+    except (urllib.error.URLError, TimeoutError) as e:
+        # VPNが切れている・社内の入口に届かない、など
+        sys.exit(f"error: {API_URL} に接続できません（{getattr(e, 'reason', e)}）")
 
 
 def show(obj) -> None:
