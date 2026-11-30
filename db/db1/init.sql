@@ -24,6 +24,8 @@ CREATE TABLE devices (
     public_key TEXT NOT NULL,          -- Ed25519公開鍵（PEM）
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     revoked_at TIMESTAMPTZ,            -- 紛失時などに失効させる
+    approved_at TIMESTAMPTZ,           -- NULL の間は承認待ち（ログインできない）
+    approved_by TEXT,                  -- 承認した人（管理者か本人）
     UNIQUE (user_id, name)
 );
 

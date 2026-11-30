@@ -66,6 +66,11 @@
       <div id="tab-me" class="tab">
         <dl id="me-list" class="kv"></dl>
         <button id="btn-logout" type="button" class="secondary">ログアウト</button>
+
+        <h2 class="section-gap">自分の端末</h2>
+        <p class="hint">新しい端末は、ここ（承認済みの端末）か管理者が承認するまで使えません。身に覚えのない「承認待ち」があれば、パスワードが漏れている可能性があります。すぐ失効させて、パスワードを変えてください。</p>
+        <button id="btn-my-devices" type="button" class="secondary">一覧を更新</button>
+        <ul id="my-devices" class="list"></ul>
       </div>
 
       <div id="tab-db1" class="tab" hidden>
@@ -131,6 +136,10 @@
         </form>
         <button id="btn-users" type="button" class="secondary">一覧を更新</button>
         <ul id="users" class="list"></ul>
+
+        <h2 class="section-gap">承認待ちの端末</h2>
+        <button id="btn-pending-devices" type="button" class="secondary">一覧を更新</button>
+        <ul id="pending-devices" class="list"></ul>
 
         <h2 class="section-gap">編集申請</h2>
         <p class="hint">自分の申請は承認・却下できません（職務分掌）。</p>

@@ -8,6 +8,9 @@
   register <username> <端末名>    公開鍵をサーバーに登録する
   login                          鍵で署名してログインする（社外ならパスワードも聞かれる）
   me                             自分の権限・接続元ネットワークを表示
+  devices                        自分の端末の一覧（承認待ち・有効・失効）
+  approve-device <端末id>         承認待ちの端末を承認（本人の別端末 か admin）
+  revoke-device <端末id>          端末を失効させる（本人 か admin）
 
   notes                          DB1の業務メモ一覧
   add-note <タイトル> <本文>       DB1に業務メモを追加
@@ -28,6 +31,7 @@
   approve <申請id> [コメント]      申請を承認（admin のみ・自分の申請は不可）
   reject <申請id> [コメント]       申請を却下（admin のみ・自分の申請は不可）
   revoke-permit <申請id>          承認済みの許可を取り消す（admin のみ）
+  pending-devices                承認待ちの端末の一覧（admin のみ）
   audit [件数]                   監査ログ（admin のみ）
 """
 import base64
@@ -118,6 +122,8 @@ def cmd_register(username: str, device_name: str) -> None:
     })
     DEVICE_INFO.write_text(json.dumps({"username": username, "device_id": res["device_id"]}))
     print(f"[{DEVICE}] 端末を登録しました (device_id={res['device_id']})")
+    print("  この端末は承認待ちです。管理者か、承認済みの別の端末で approve-device "
+          f"{res['device_id']} を実行すると使えるようになります")
 
 
 def cmd_login() -> None:
@@ -185,6 +191,22 @@ def cmd_doc_edit(doc_id: str, title: str, body: str) -> None:
 
 # ------------------------------------------------------------ 権限管理
 
+def cmd_devices() -> None:
+    show(call("GET", "/devices", token=token()))
+
+
+def cmd_approve_device(device_id: str) -> None:
+    show(call("POST", f"/devices/{device_id}/approve", token=token()))
+
+
+def cmd_revoke_device(device_id: str) -> None:
+    show(call("POST", f"/devices/{device_id}/revoke", token=token()))
+
+
+def cmd_pending_devices() -> None:
+    show(call("GET", "/admin/devices?pending_only=true", token=token()))
+
+
 def cmd_users() -> None:
     show(call("GET", "/admin/users", token=token()))
 
@@ -234,6 +256,10 @@ COMMANDS = {
     "register": (cmd_register, 2),
     "login": (cmd_login, 0),
     "me": (cmd_me, 0),
+    "devices": (cmd_devices, 0),
+    "approve-device": (cmd_approve_device, 1),
+    "revoke-device": (cmd_revoke_device, 1),
+    "pending-devices": (cmd_pending_devices, 0),
     "notes": (cmd_notes, 0),
     "add-note": (cmd_add_note, 2),
     "docs": (cmd_docs, 0),

@@ -33,6 +33,11 @@ def db_unavailable(request: Request, exc: psycopg.OperationalError):
     return JSONResponse(status_code=503, content={"detail": "database temporarily unavailable"})
 
 AUTH_FAILED = HTTPException(status_code=401, detail="authentication failed")
+AUTH_LOCKED = HTTPException(status_code=429, detail="too many failed attempts; try again later")
+
+# アカウント単位のロック：同じユーザー名で一定時間に何回も失敗したら、しばらく受け付けない
+LOCKOUT_THRESHOLD = int(os.environ.get("LOCKOUT_THRESHOLD", "5"))
+LOCKOUT_WINDOW = timedelta(minutes=int(os.environ.get("LOCKOUT_MINUTES", "15")))
 
 
 class DeviceRegisterRequest(BaseModel):
@@ -74,6 +79,18 @@ class DecisionIn(BaseModel):
 
 # ---------------------------------------------------------------- 認証まわり
 
+def locked_out(conn, username: str) -> bool:
+    """直近の失敗回数（ログイン・端末登録）でロック中かを判断する。
+    存在しないユーザー名でも同じように数えるので、ロックの有無からユーザーの存在はわからない。"""
+    row = conn.execute(
+        """SELECT count(*) AS n FROM audit_logs
+           WHERE username = %s AND result = 'failed' AND action IN ('login', 'device.register')
+             AND at > now() - %s""",
+        (username, LOCKOUT_WINDOW),
+    ).fetchone()
+    return row["n"] >= LOCKOUT_THRESHOLD
+
+
 def check_password(conn, username: str, password: str) -> dict:
     user = conn.execute(
         "SELECT id, password_hash FROM users WHERE username = %s", (username,)
@@ -96,14 +113,25 @@ def health():
 
 @app.post("/devices", status_code=201)
 def register_device(req: DeviceRegisterRequest, request: Request):
-    """端末の公開鍵を登録する。本人確認のためパスワードが必要。"""
+    """端末の公開鍵を登録する。本人確認のためパスワードが必要。
+    登録しただけではログインできない（承認待ち）。管理者か、本人の承認済みの別端末で承認して初めて使える。
+    パスワードを盗まれても、攻撃者の端末を勝手に登録して入ることはできない。"""
     ip, network = network_of(request)
     try:
         parse_public_key(req.public_key)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     with connect_db1() as conn:
-        user = check_password(conn, req.username, req.password)
+        if locked_out(conn, req.username):
+            audit(ip=ip, network=network, username=req.username, action="device.register",
+                  target="locked", result="denied")
+            raise AUTH_LOCKED
+        try:
+            user = check_password(conn, req.username, req.password)
+        except HTTPException:
+            audit(ip=ip, network=network, username=req.username, action="device.register",
+                  target="bad_password", result="failed")
+            raise
         exists = conn.execute(
             "SELECT 1 FROM devices WHERE user_id = %s AND name = %s", (user["id"], req.device_name)
         ).fetchone()
@@ -114,21 +142,28 @@ def register_device(req: DeviceRegisterRequest, request: Request):
             (user["id"], req.device_name, req.public_key),
         ).fetchone()
     audit(ip=ip, network=network, username=req.username, device_id=device["id"],
-          action="device.register", target=req.device_name, result="allowed")
-    return {"device_id": device["id"]}
+          action="device.register", target=f"{req.device_name} (pending)", result="allowed")
+    return {"device_id": device["id"], "status": "pending"}
 
 
 @app.post("/auth/challenge")
 def create_challenge(req: ChallengeRequest, request: Request):
     """ログイン1段目：使い捨てのランダム値（nonce）を発行する。"""
-    _, network = network_of(request)
+    ip, network = network_of(request)
     with connect_db1() as conn:
+        if locked_out(conn, req.username):
+            raise AUTH_LOCKED
         device = conn.execute(
-            """SELECT d.id FROM devices d JOIN users u ON u.id = d.user_id
+            """SELECT d.id, d.approved_at FROM devices d JOIN users u ON u.id = d.user_id
                WHERE u.username = %s AND d.id = %s AND d.revoked_at IS NULL""",
             (req.username, req.device_id),
         ).fetchone()
         if device is None:
+            raise AUTH_FAILED
+        if device["approved_at"] is None:
+            # 承認待ちの端末。理由は返さず（AUTH_FAILED）、監査ログにだけ残す
+            audit(ip=ip, network=network, username=req.username, device_id=device["id"],
+                  action="login", target="device_pending", result="denied")
             raise AUTH_FAILED
         challenge_id = secrets.token_urlsafe(16)
         nonce = secrets.token_urlsafe(32)
@@ -155,7 +190,8 @@ def verify_challenge(req: VerifyRequest, request: Request):
             """UPDATE challenges c SET used_at = now()
                FROM devices d JOIN users u ON u.id = d.user_id
                WHERE c.id = %s AND c.device_id = d.id
-                 AND c.used_at IS NULL AND c.expires_at > now() AND d.revoked_at IS NULL
+                 AND c.used_at IS NULL AND c.expires_at > now()
+                 AND d.revoked_at IS NULL AND d.approved_at IS NOT NULL
                RETURNING c.id, c.nonce, d.id AS device_id, d.public_key,
                          u.id AS user_id, u.username""",
             (req.challenge_id,),
@@ -170,6 +206,10 @@ def verify_challenge(req: VerifyRequest, request: Request):
 
         if ch is None:
             fail("invalid_challenge")
+        if locked_out(conn, ch["username"]):
+            audit(ip=ip, network=network, action="login", target="locked", result="denied",
+                  username=ch["username"], device_id=ch["device_id"])
+            raise AUTH_LOCKED
         if not verify_signature(ch["public_key"], challenge_message(ch["id"], ch["nonce"]), req.signature):
             fail("bad_signature")
         password_verified = False
@@ -209,7 +249,8 @@ def current_user(request: Request, authorization: str = Header(default="")) -> d
             """SELECT u.id, u.username, s.device_id, s.password_verified FROM sessions s
                JOIN users u ON u.id = s.user_id
                JOIN devices d ON d.id = s.device_id
-               WHERE s.token = %s AND s.expires_at > now() AND d.revoked_at IS NULL""",
+               WHERE s.token = %s AND s.expires_at > now()
+                 AND d.revoked_at IS NULL AND d.approved_at IS NOT NULL""",
             (token,),
         ).fetchone()
         if user is None:
@@ -274,6 +315,77 @@ def require_admin(user: dict = Depends(current_user)) -> dict:
     return user
 
 
+# ---------------------------------------------------------------- 端末の管理（承認・失効）
+
+DEVICE_COLUMNS = """d.id, u.username, d.name, d.created_at, d.approved_at, d.approved_by, d.revoked_at,
+    CASE WHEN d.revoked_at IS NOT NULL THEN 'revoked'
+         WHEN d.approved_at IS NULL THEN 'pending' ELSE 'active' END AS status"""
+
+
+@app.get("/devices")
+def list_my_devices(user: dict = Depends(current_user)):
+    """自分の端末の一覧。身に覚えのない承認待ちがあれば、パスワードが漏れているかもしれない。"""
+    with connect_db1() as conn:
+        rows = conn.execute(
+            f"SELECT {DEVICE_COLUMNS} FROM devices d JOIN users u ON u.id = d.user_id "
+            "WHERE d.user_id = %s ORDER BY d.id",
+            (user["id"],),
+        ).fetchall()
+    for r in rows:
+        r["current"] = r["id"] == user["device_id"]
+    return rows
+
+
+@app.get("/admin/devices")
+def list_all_devices(pending_only: bool = False, admin: dict = Depends(require_admin)):
+    where = "WHERE d.approved_at IS NULL AND d.revoked_at IS NULL" if pending_only else ""
+    with connect_db1() as conn:
+        return conn.execute(
+            f"SELECT {DEVICE_COLUMNS} FROM devices d JOIN users u ON u.id = d.user_id {where} ORDER BY d.id"
+        ).fetchall()
+
+
+def device_for_change(device_id: int, user: dict, action: str) -> dict:
+    """端末を承認・失効できるのは、その端末の持ち主（承認済みの別端末でログイン中）か管理者だけ。"""
+    with connect_db1() as conn:
+        dev = conn.execute(
+            "SELECT id, user_id, name, approved_at, revoked_at FROM devices WHERE id = %s",
+            (device_id,),
+        ).fetchone()
+    if dev is None:
+        raise HTTPException(status_code=404, detail="device not found")
+    if dev["user_id"] != user["id"] and "admin" not in user["roles"]:
+        log(user, action, "denied", f"device:{device_id}")
+        raise HTTPException(status_code=403, detail="only the owner or an admin can do this")
+    return dev
+
+
+@app.post("/devices/{device_id}/approve")
+def approve_device(device_id: int, user: dict = Depends(current_user)):
+    dev = device_for_change(device_id, user, "device.approve")
+    if dev["revoked_at"] is not None or dev["approved_at"] is not None:
+        raise HTTPException(status_code=409, detail="device is not pending")
+    with connect_db1() as conn:
+        conn.execute(
+            "UPDATE devices SET approved_at = now(), approved_by = %s WHERE id = %s AND approved_at IS NULL",
+            (user["username"], device_id),
+        )
+    log(user, "device.approve", "allowed", f"device:{device_id} {dev['name']}")
+    return {"device_id": device_id, "status": "active"}
+
+
+@app.post("/devices/{device_id}/revoke")
+def revoke_device(device_id: int, user: dict = Depends(current_user)):
+    """端末を失効させる（紛失・身に覚えのない登録など）。その端末のトークンもすぐ使えなくなる。"""
+    dev = device_for_change(device_id, user, "device.revoke")
+    if dev["revoked_at"] is not None:
+        raise HTTPException(status_code=409, detail="device is already revoked")
+    with connect_db1() as conn:
+        conn.execute("UPDATE devices SET revoked_at = now() WHERE id = %s", (device_id,))
+    log(user, "device.revoke", "allowed", f"device:{device_id} {dev['name']}")
+    return {"device_id": device_id, "status": "revoked"}
+
+
 @app.get("/admin/users")
 def list_users(admin: dict = Depends(require_admin)):
     with connect_db1() as conn:
@@ -289,6 +401,10 @@ def list_users(admin: dict = Depends(require_admin)):
 def grant_role(username: str, role: str, admin: dict = Depends(require_admin)):
     if role not in ROLES:
         raise HTTPException(status_code=400, detail=f"unknown role (choose from {sorted(ROLES)})")
+    if username == admin["username"]:
+        # 職務分掌：自分で自分に権限を足せると、申請・承認の仕組みを迂回できてしまう
+        log(admin, "role.grant", "denied", f"{username}:{role} (self)")
+        raise HTTPException(status_code=403, detail="cannot grant roles to yourself; ask another admin")
     with connect_db1() as conn:
         target = conn.execute("SELECT id FROM users WHERE username = %s", (username,)).fetchone()
         if target is None:

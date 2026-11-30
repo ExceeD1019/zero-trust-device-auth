@@ -100,6 +100,15 @@ async function run(fn) {
       showMessage(`ログインし直してください（${e.message}）`, true);
       return;
     }
+    if (e instanceof ApiError && e.status === 429) {
+      showMessage(`失敗が続いたため、しばらく受け付けません。時間をおいて試してください（${e.message}）`, true);
+      return;
+    }
+    if (e instanceof ApiError && e.status === 401 && !getToken()) {
+      // ログイン失敗の理由はサーバーが教えない（攻撃者へのヒントになるため）。よくある原因だけ案内する
+      showMessage(`ログインできませんでした。パスワード違いのほか、端末が承認待ち・失効していることもあります（${e.message}）`, true);
+      return;
+    }
     showMessage(e.message || String(e), true);
   }
 }
@@ -148,7 +157,7 @@ $("register-form").addEventListener("submit", (ev) => {
     });
     await idbSet("info", { username: f.get("username"), device_id: res.device_id, device_name: f.get("device_name") });
     ev.target.reset();
-    showMessage(`端末を登録しました（device_id=${res.device_id}）`);
+    showMessage(`端末を登録しました（device_id=${res.device_id}）。承認待ちです：管理者か、承認済みの別の端末で承認されるとログインできます。`);
     await render();
   });
 });
@@ -271,6 +280,52 @@ function el(tag, className, text) {
 }
 
 const STATUS_LABEL = { pending: "承認待ち", approved: "承認済み", rejected: "却下", revoked: "取り消し", expired: "期限切れ" };
+
+// 端末（承認待ち・有効・失効）
+function deviceItem(d, reload) {
+  const li = el("li");
+  const head = el("div");
+  const label = { pending: "承認待ち", active: "有効", revoked: "失効" }[d.status] ?? d.status;
+  head.append(el("span", `status ${d.status === "active" ? "approved" : d.status}`, label),
+    ` ${d.name}（${d.username} / device_id ${d.id}）${d.current ? "　← この端末" : ""}`);
+  li.append(head);
+  const meta = [`登録 ${fmtTime(d.created_at)}`];
+  if (d.approved_at) meta.push(`${d.approved_by} が承認 ${fmtTime(d.approved_at)}`);
+  if (d.revoked_at) meta.push(`失効 ${fmtTime(d.revoked_at)}`);
+  li.append(el("div", "meta", meta.join(" ／ ")));
+  const actions = el("div", "actions");
+  const add = (label, cls, path, msg, ask) => {
+    const btn = el("button", cls, label);
+    btn.type = "button";
+    btn.addEventListener("click", () => run(async () => {
+      if (ask && !confirm(ask)) return;
+      await api("POST", `/devices/${d.id}/${path}`);
+      showMessage(msg);
+      await reload();
+    }));
+    actions.append(btn);
+  };
+  if (d.status === "pending") add("承認", "", "approve", `端末「${d.name}」を承認しました`);
+  if (d.status !== "revoked" && !d.current) add("失効させる", "danger", "revoke", `端末「${d.name}」を失効させました`,
+    `端末「${d.name}」を失効させますか？この端末ではログインできなくなります。`);
+  if (actions.childElementCount) li.append(actions);
+  return li;
+}
+
+async function loadMyDevices() {
+  const list = await api("GET", "/devices");
+  const ul = $("my-devices");
+  ul.replaceChildren(...list.map((d) => deviceItem(d, loadMyDevices)));
+}
+$("btn-my-devices").addEventListener("click", () => run(loadMyDevices));
+
+async function loadPendingDevices() {
+  const list = await api("GET", "/admin/devices?pending_only=true");
+  const ul = $("pending-devices");
+  ul.replaceChildren(...list.map((d) => deviceItem(d, loadPendingDevices)));
+  if (!list.length) ul.textContent = "承認待ちの端末はありません";
+}
+$("btn-pending-devices").addEventListener("click", () => run(loadPendingDevices));
 
 // 申請1件ぶりの表示（自分の申請一覧・管理者の一覧で共通）
 function requestItem(r) {
@@ -448,7 +503,8 @@ $("btn-audit").addEventListener("click", () => run(loadAudit));
 for (const btn of document.querySelectorAll(".tabs button")) {
   btn.addEventListener("click", () => {
     if (btn.dataset.tab === "tab-db2" && !$("db2-request").hidden) run(loadMyRequests);
-    if (btn.dataset.tab === "tab-admin") run(async () => { await loadUsers(); await loadRequests(); await loadAudit(); });
+    if (btn.dataset.tab === "tab-admin") run(async () => { await loadUsers(); await loadPendingDevices(); await loadRequests(); await loadAudit(); });
+    if (btn.dataset.tab === "tab-me") run(loadMyDevices);
     if (btn.dataset.tab === "tab-db1") run(loadNotes);
   });
 }
@@ -503,6 +559,7 @@ async function render() {
   setNetworkBadge(me.network);
   renderMe();
   showSection("home");
+  await loadMyDevices();
 }
 
 run(render);

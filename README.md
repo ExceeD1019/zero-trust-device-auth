@@ -8,6 +8,7 @@
 ## デモ
 
 社外のスマホ（Cloudflareトンネル経由）で申請 → 管理者 boss が承認 → スマホで承認された文書だけ編集、の流れ。最後の画面は監査ログ。
+（このGIFは端末の承認制を入れる前に撮ったもの。今は端末を登録したあと、承認されるまでログインできない）
 
 <p align="center"><img src="docs/demo.gif" alt="社外からの編集申請と承認のデモ" width="360"></p>
 
@@ -201,14 +202,25 @@ docker compose exec api python -m app.create_user bob
 
 `-e DEVICE=<名前>` で、どの端末として動くかを選ぶ（鍵は `client/keys/<名前>/` に保存される）。
 
+**新しい端末は承認制**。登録しただけではログインできず、管理者か、本人の承認済みの別端末で承認して初めて使える。
+最初の1台（まだ承認済みの端末を持っていない人）は、サーバー側のコマンドで承認する。
+
 ```bash
 docker compose run --rm -e DEVICE=alice office keygen
-docker compose run --rm -e DEVICE=alice office register alice alice-laptop
+docker compose run --rm -e DEVICE=alice office register alice alice-laptop   # → 承認待ち
+docker compose exec api python -m app.approve_device alice alice-laptop    # 最初の管理者の1台目はサーバーで承認
 docker compose run --rm -e DEVICE=alice office login        # 社内 → 鍵だけでログイン
 
 docker compose run --rm -e DEVICE=bob office keygen
-docker compose run --rm -e DEVICE=bob office register bob bob-laptop
+docker compose run --rm -e DEVICE=bob office register bob bob-laptop       # → 承認待ち（device_id が表示される）
+docker compose run --rm -e DEVICE=alice office pending-devices              # 管理者が承認待ちを確認して
+docker compose run --rm -e DEVICE=alice office approve-device <bobの端末id>   # 承認
 docker compose run --rm -e DEVICE=bob office login
+
+# 2台目以降は、本人が承認済みの端末から承認できる
+docker compose run --rm -e DEVICE=bob office devices                       # 自分の端末の一覧
+docker compose run --rm -e DEVICE=bob office approve-device <新しい端末id>
+docker compose run --rm -e DEVICE=bob office revoke-device <身に覚えのない端末id>
 ```
 
 ### 5. 試してみる
@@ -246,6 +258,7 @@ docker compose run --rm -e DEVICE=alice office audit                        # �
 
 ブラウザで http://localhost:8080/ を開くと、Web版の端末クライアントが使える（PCのブラウザは社外扱い）。
 鍵の作成 → 公開鍵の登録 → ログイン → DB1/DB2の操作 → 権限管理まで、画面から操作できる。
+登録した端末は承認待ちになる。本人の承認済みの端末（「状態」タブの「自分の端末」）か、管理者（「管理」タブの「承認待ちの端末」）が承認すると、ログインできるようになる。
 
 スマホから試すときは、Cloudflare の一時トンネルで公開する。**トンネルは必ず社外ネットワーク側に置く**（社内側に置くと、インターネットからのアクセスがすべて社内扱いになってしまう）。
 
@@ -319,7 +332,11 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | メソッド | パス | 必要なもの | 内容 |
 |---|---|---|---|
 | GET | /health | なし | 生存確認 |
-| POST | /devices | パスワード | 端末の公開鍵を登録 |
+| POST | /devices | パスワード | 端末の公開鍵を登録（承認待ちで作られる） |
+| GET | /devices | トークン | 自分の端末の一覧 |
+| POST | /devices/{id}/approve | 本人（承認済みの別端末）か `admin` | 承認待ちの端末を承認 |
+| POST | /devices/{id}/revoke | 本人か `admin` | 端末を失効（その端末のトークンもすぐ無効） |
+| GET | /admin/devices?pending_only=true | `admin` | 全員の端末（承認待ちだけ） |
 | POST | /auth/challenge | なし | ログイン1段目：チャレンジ発行 |
 | POST | /auth/verify | 署名（社外ならパスワードも） | ログイン2段目：トークン発行（30分有効） |
 | GET | /me | トークン | 自分の権限・接続元 |
@@ -338,7 +355,7 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | POST | /admin/requests/{id}/reject | `admin`（申請者以外） | 却下 |
 | POST | /admin/requests/{id}/revoke | `admin`（申請者以外） | 承認済みの許可を取り消し |
 | GET | /admin/audit-logs | `admin` | 監査ログ |
-| PUT | /admin/users/{name}/roles/{role} | `admin` | 権限の付与 |
+| PUT | /admin/users/{name}/roles/{role} | `admin`（自分以外に） | 権限の付与 |
 | DELETE | /admin/users/{name}/roles/{role} | `admin` | 権限の剥奪 |
 
 ## 設計メモ
@@ -371,6 +388,12 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 - トークンは発行した端末と紐づけている。端末を失効（`revoked_at`）させると、その端末のトークンもすぐ使えなくなる
 - 権限と接続元は、ログイン時ではなく**毎回のリクエストのたびに**確認する。権限を剥奪したら、ログインし直さなくても次の操作から効く
 - 最初の管理者は、サーバーに直接入れる人がコマンドで作る（APIでは作れない）。管理者は自分の `admin` 権限を外せない（誰も管理できなくなるのを防ぐため）
+- **新しい端末は承認制**。以前は「パスワードだけで端末を登録できる」ため、パスワードを盗めば攻撃者が自分の鍵を登録して入れた（端末の鍵という2つ目の要素が、実質パスワード1つに崩れていた）。今は、管理者か本人の承認済みの別端末が承認するまでログインできない。身に覚えのない承認待ちは、パスワード漏れの合図にもなる
+- **管理者は自分に権限を付与できない**（別の管理者が行う）。以前は自分に `db2_editor` を付ければ、社外からの申請・承認を通さずに社内から直接編集できた
+- **ログインの回数制限は2段**：
+  - nginx：接続元IPごとに、ログイン・端末登録は 1分20回（まとめて10回）まで。超えたら 429
+  - API：同じユーザー名で 15分に5回失敗したら、15分ロック（429）。存在しないユーザー名でも同じ動きなので、ロックからユーザーの有無はわからない。ロックの判定には監査ログの失敗記録を使う
+  - 注意：アカウントのロックは、攻撃者がわざと失敗してロックさせる嫌がらせ（DoS）に使われうる。期間を短く（15分）して影響を抑えている。Cloudflare トンネル経由の利用者は全員が同じ接続元に見えるので、IPごとの制限を共有する
 
 ### DB2（機密）
 - APIはDB2に、閲覧用（SELECTだけ）と書き込み用の**別々のDBユーザー**で接続する。閲覧の処理にバグがあっても、DBの側で書き込みが拒否される
@@ -467,6 +490,20 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | 旧プライマリ db2 をそのまま起動 | 起動を中止（相手がすでにプライマリ） |
 | `db2-rejoin.sh db2`（`--yes` なし / あり） | 中止 / db2 が複製として復帰し、フェイルオーバー後の編集も入っている |
 | 両方まっさらな状態から起動（わざと複製側を先に起動） | 複製側はプライマリの初期化を待ってからコピーし、正しく2台構成になる |
+
+### セキュリティ見直し（端末承認・自分への権限付与・回数制限）
+| ケース | 結果 |
+|---|---|
+| 盗んだパスワードで攻撃者が新しい端末を登録 → ログイン | 登録は承認待ち、ログインは 401（監査ログに `device_pending`） |
+| 本人が承認済みの端末で一覧を見て、身に覚えのない端末を失効 | 失効。以後その端末は承認もできない（409） |
+| 正規の新しい端末を、本人の別端末で承認 → ログイン | 成功 |
+| 管理者でない人が、他人の承認待ち端末を承認 | 403 |
+| 承認済みの端末がない人の1台目 | サーバー側のコマンドで承認できる |
+| 管理者が自分に `db2_editor` を付与 | 403（監査ログに denied）。別の管理者からの付与は成功 |
+| パスワードを5回間違える → 正しいパスワード | 429（社内から鍵だけのログインもロック中） |
+| 存在しないユーザー名で6回 | 5回目まで 401、6回目から 429（実在するユーザーと同じ動き） |
+| 1つのIPからログインを40回連打 | 最初の11回だけ通り、残りは nginx が 429 |
+| Web画面：登録 → 承認待ちでログイン失敗 → 別のブラウザから承認 → ログイン → 失効 | 承認待ちでは案内つきのエラー。失効させると、その端末は次の操作でログイン画面に戻る |
 
 <details><summary>ステップ2のテスト</summary>
 
