@@ -2,7 +2,9 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
+import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .audit import audit
@@ -22,7 +24,13 @@ CHALLENGE_TTL = timedelta(seconds=60)
 PERMIT_TTL = timedelta(minutes=int(os.environ.get("PERMIT_TTL_MINUTES", "30")))
 ROLES = {"admin", "db2_editor"}
 
-app = FastAPI(title="Device Auth Portfolio - Step 4")
+app = FastAPI(title="Device Auth Portfolio - Step 5")
+
+
+@app.exception_handler(psycopg.OperationalError)
+def db_unavailable(request: Request, exc: psycopg.OperationalError):
+    """DBにつながらない（プライマリ停止中など）ときは 500 ではなく 503 を返す。内部の詳細は返さない。"""
+    return JSONResponse(status_code=503, content={"detail": "database temporarily unavailable"})
 
 AUTH_FAILED = HTTPException(status_code=401, detail="authentication failed")
 
@@ -407,7 +415,7 @@ def edit_access(user: dict, doc_id: int) -> str:
 def get_doc_raw(doc_id: int, user: dict = Depends(current_user)):
     """編集用に文字のまま返す。社内の db2_editor か、承認済みの申請があるときだけ。"""
     via = edit_access(user, doc_id)
-    with connect_db2_reader() as conn:
+    with connect_db2_reader(fresh=True) as conn:  # 編集の元になるので、複製ではなくプライマリの最新を読む
         doc = conn.execute(
             "SELECT id, title, body, updated_by, updated_at FROM confidential_docs WHERE id = %s",
             (doc_id,),

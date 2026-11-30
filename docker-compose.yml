@@ -26,6 +26,24 @@ networks:
       config:
         - subnet: 172.30.0.0/24
 
+x-db2-env: &db2-env
+  POSTGRES_USER: owner
+  POSTGRES_PASSWORD: ${DB2_PASSWORD}
+  POSTGRES_DB: confidential
+  DB2_READER_PASSWORD: ${DB2_READER_PASSWORD}
+  DB2_WRITER_PASSWORD: ${DB2_WRITER_PASSWORD}
+  DB2_REPLICATION_PASSWORD: ${DB2_REPLICATION_PASSWORD}
+
+x-db2-node: &db2-node
+  image: postgres:16
+  entrypoint: ["bash", "/node-entrypoint.sh"]
+  networks: [backend]
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U owner -d confidential"]
+    interval: 3s
+    timeout: 3s
+    retries: 10
+
 x-client: &client
   build: ./client
   profiles: ["tools"]
@@ -60,8 +78,11 @@ services:
     build: ./api
     environment:
       DB1_DSN: postgresql://app:${DB1_PASSWORD}@db1:5432/business
-      DB2_READER_DSN: postgresql://app_reader:${DB2_READER_PASSWORD}@db2:5432/confidential
-      DB2_WRITER_DSN: postgresql://app_writer:${DB2_WRITER_PASSWORD}@db2:5432/confidential
+      # DB2は2台（db2 / db2b）。どちらがプライマリかは状況で変わるので、両方を書いて接続時に選ばせる
+      #   閲覧: 複製（standby）を優先。複製が落ちていればプライマリで読む
+      #   書き込み: 書き込めるノード（read-write）だけ。フェイルオーバー後も設定変更なしで新しいプライマリにつながる
+      DB2_READER_DSN: postgresql://app_reader:${DB2_READER_PASSWORD}@db2:5432,db2b:5432/confidential?target_session_attrs=prefer-standby&connect_timeout=2
+      DB2_WRITER_DSN: postgresql://app_writer:${DB2_WRITER_PASSWORD}@db2:5432,db2b:5432/confidential?target_session_attrs=read-write&connect_timeout=2
       TOKEN_TTL_MINUTES: "30"
       TRUSTED_PROXY: 172.30.0.10            # この相手から来たときだけ X-Real-IP を信用する
       INTERNAL_NETWORKS: 172.30.1.128/25,10.13.13.0/24   # 社内として扱うIPの範囲（社内LAN＋VPN）
@@ -69,8 +90,13 @@ services:
     depends_on:
       db1:
         condition: service_healthy
+      # DB2はどちらか1台が動いていればよい（フェイルオーバーで止めたノードがあっても起動できるように）
       db2:
-        condition: service_healthy
+        condition: service_started
+        required: false
+      db2b:
+        condition: service_started
+        required: false
 
   # VPNゲートウェイ。社外ネットワークで待ち受け、トンネルから来た通信を社内の nginx にだけ通す
   #   端末の追加: docker compose exec vpn peer.sh add <name>
@@ -131,23 +157,32 @@ services:
       db1:
         condition: service_healthy
 
+  # DB2（機密）は2台構成。最初は db2 がプライマリ、db2b がストリーミングレプリケーションの複製
+  # 起動時の役割決め・二重プライマリ防止は db/db2/node-entrypoint.sh
   db2:
-    image: postgres:16
+    <<: *db2-node
     environment:
-      POSTGRES_USER: owner
-      POSTGRES_PASSWORD: ${DB2_PASSWORD}
-      POSTGRES_DB: confidential
-      DB2_READER_PASSWORD: ${DB2_READER_PASSWORD}
-      DB2_WRITER_PASSWORD: ${DB2_WRITER_PASSWORD}
+      <<: *db2-env
+      DB2_NODE: db2
+      DB2_PEER: db2b
+      DB2_BOOTSTRAP_PRIMARY: "true"   # 両方が空のときは、こちらがプライマリとして初期化する
     volumes:
       - ./db/db2/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+      - ./db/db2/zz-replication.sh:/docker-entrypoint-initdb.d/zz-replication.sh:ro
+      - ./db/db2/node-entrypoint.sh:/node-entrypoint.sh:ro
       - db2-data:/var/lib/postgresql/data
-    networks: [backend]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U owner -d confidential"]
-      interval: 3s
-      timeout: 3s
-      retries: 10
+
+  db2b:
+    <<: *db2-node
+    environment:
+      <<: *db2-env
+      DB2_NODE: db2b
+      DB2_PEER: db2
+    volumes:
+      - ./db/db2/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+      - ./db/db2/zz-replication.sh:/docker-entrypoint-initdb.d/zz-replication.sh:ro
+      - ./db/db2/node-entrypoint.sh:/node-entrypoint.sh:ro
+      - db2b-data:/var/lib/postgresql/data
 
   # 端末役のクライアント。常駐させず、コマンドのたびに起動する
   #   社内から: docker compose run --rm office <コマンド>
@@ -178,3 +213,4 @@ volumes:
   grafana-data:
   db1-data:
   db2-data:
+  db2b-data:
