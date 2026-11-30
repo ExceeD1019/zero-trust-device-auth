@@ -94,8 +94,10 @@ services:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: ${DB1_PASSWORD}
       POSTGRES_DB: business
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD}
     volumes:
       - ./db/db1/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./db/db1/zz-grafana.sh:/docker-entrypoint-initdb.d/zz-grafana.sh:ro   # Grafana用の読み取り専用ユーザー
       - db1-data:/var/lib/postgresql/data
     networks: [backend]
     healthcheck:
@@ -103,6 +105,31 @@ services:
       interval: 3s
       timeout: 3s
       retries: 10
+
+  # 監査ログのダッシュボード。DB1 には audit_logs しか読めないユーザーでつなぐ
+  #   PCのブラウザで http://localhost:3000 （admin / .env の GRAFANA_ADMIN_PASSWORD）
+  grafana:
+    image: grafana/grafana-oss:11.3.1
+    environment:
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"          # 利用統計を外に送らない
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/audit.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"   # このPCからだけ開ける
+    networks: [backend, office]  # DB1 に届くのは backend 側。office は画面を開くための出入口
+    depends_on:
+      db1:
+        condition: service_healthy
 
   db2:
     image: postgres:16
@@ -148,5 +175,6 @@ services:
       - ./vpn/data/peers:/vpn:ro
 
 volumes:
+  grafana-data:
   db1-data:
   db2-data:

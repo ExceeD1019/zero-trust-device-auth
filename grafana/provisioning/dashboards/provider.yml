@@ -1,0 +1,8 @@
+# ダッシュボードはファイル（grafana/dashboards/*.json）から読み込む。画面からの変更は保存させない
+apiVersion: 1
+providers:
+  - name: portfolio
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

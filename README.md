@@ -3,7 +3,7 @@
 端末の鍵で認証し、接続元ネットワーク（社内/社外）とアカウントの権限によって、機密DBへのアクセスを切り替えるシステム。
 ゼロトラストの考え方で、社内からの接続も毎回検証する。
 
-> 現在：**ステップ4まで完成＋ステップ5のVPN（WireGuard）**
+> 現在：**ステップ4まで完成＋ステップ5のVPN（WireGuard）・監査ログのダッシュボード（Grafana）**
 
 ## デモ
 
@@ -20,7 +20,7 @@
 - [x] 4. 社外からDB2を編集するための申請・承認フロー（JITアクセス）＋監査ログの閲覧
 - [ ] 5. 発展
   - [x] WireGuard：社外の端末がVPNでつなぐと社内扱いになる
-  - [ ] Grafana：監査ログの可視化
+  - [x] Grafana：監査ログの可視化
   - [ ] レプリケーション
 
 ## 構成
@@ -109,6 +109,25 @@
 - VPNゲートウェイは、トンネルから来た通信を **nginx の80番だけ**に通す（`iptables` の FORWARD を既定で拒否）。VPNに入れても、社内の他のサーバーやDBには届かない
 - VPNの端末を削除すると、その場でVPNに入れなくなる。VPN経由（鍵だけ）で取ったトークンは、VPNを切って社外から使うとパスワード付きの再ログインを求められる
 
+## 監査ログのダッシュボード（Grafana）
+
+監査ログ（`audit_logs`）を Grafana で見られるようにした。PCのブラウザで http://localhost:3000 を開く。
+
+<p align="center"><img src="docs/grafana.png" alt="監査ログのダッシュボード" width="760"></p>
+
+| パネル | わかること |
+|---|---|
+| 操作の総数・拒否・ログイン失敗・VPN経由 | 期間内の件数。拒否や失敗が急に増えたら要確認 |
+| 結果別の推移 | 許可・拒否・失敗の時間ごとの変化 |
+| 接続元別 | 社内・社外・VPNの割合（VPNは接続元IP `10.13.13.x` で区別） |
+| ログイン失敗が多い接続元 | 同じIPから失敗が続いていれば、総当たりや盗んだ鍵の悪用を疑う |
+| 拒否・失敗の一覧 | 誰が・どこから・何をして拒否されたか |
+| DB2（機密）へのアクセス | 閲覧・文字取得・編集・申請/承認。`via request:N` は申請の許可を使った編集 |
+
+- Grafana は DB1 に、**`audit_logs` を読むことしかできない専用ユーザー**（`grafana_reader`）でつなぐ。ユーザー・端末・セッションの表は読めず、監査ログの書き換えや削除もできない
+- 画面はこのPC（`127.0.0.1:3000`）からだけ開ける。ログイン必須で、新規登録・匿名閲覧はオフ。利用統計やアップデート確認の外部送信もオフにしている
+- データソースとダッシュボードはファイル（`grafana/`）から自動で読み込む（Infrastructure as Code）。画面で変更しても保存されないので、設定がずれない
+
 ## 技術スタック
 
 | 役割 | 技術 |
@@ -120,6 +139,7 @@
 | クライアント | Python製CLI（コンテナで実行）／ Web版（素のHTML/JS・WebCrypto） |
 | DB | PostgreSQL 16 × 2 |
 | VPN | WireGuard（Alpine Linux ＋ `wireguard-tools`、`iptables` で転送を制限） |
+| 監視 | Grafana 11（PostgreSQL をデータソースにしたダッシュボード、プロビジョニングで自動設定） |
 | 実行環境 | Docker Compose（Windows 11 + WSL2 Ubuntu） |
 
 ## 環境構築
@@ -225,6 +245,14 @@ docker compose run --rm -e DEVICE=alice-laptop -e VPN_PEER=laptop remote-vpn me 
 # VPNの端末を削除（すぐにVPNに入れなくなる）
 docker compose exec vpn peer.sh remove laptop
 ```
+
+### 8. 監査ログのダッシュボード（Grafana）
+
+http://localhost:3000 を開き、ユーザー `admin`・パスワードは `.env` の `GRAFANA_ADMIN_PASSWORD` でログインする。最初の画面が監査ログのダッシュボードになっている。
+
+> Grafana 用のDBユーザーは、DB1を新しく作るときに自動で作られる（`db/db1/zz-grafana.sh`）。
+> Grafana を追加する前から DB1 を使っている場合は、一度だけ手で作る：
+> `docker compose exec -T db1 bash < db/db1/zz-grafana.sh`
 
 ### 停止・リセット
 ```bash
@@ -372,6 +400,15 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | VPNゲートウェイを再起動 | 登録済みの端末はそのまま使える |
 | VPN経由（鍵だけ）で取ったトークンを、VPNなしの社外から使う | 401（パスワード付きの再ログインが必要） |
 | 既存の社内・社外の端末、Web版 | 変わらず動く |
+
+### ステップ5：Grafana
+| ケース | 結果 |
+|---|---|
+| `grafana_reader` で `audit_logs` を読む | 読める |
+| `grafana_reader` で `users`・`sessions` を読む | permission denied |
+| `grafana_reader` で監査ログを削除 | permission denied |
+| ログインせずにダッシュボードのAPIを開く | 401 |
+| 社外からパスワード違いのログイン×3・承認前の文字取得・VPNからの文字取得 | ダッシュボードの各パネルに、失敗3・拒否1・VPN経由2として表示される |
 
 <details><summary>ステップ2のテスト</summary>
 

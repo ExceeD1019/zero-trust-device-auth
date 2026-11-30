@@ -1,0 +1,17 @@
+# 監査ログ（DB1）への接続。読み取り専用ユーザー grafana_reader を使う
+apiVersion: 1
+datasources:
+  - name: audit-db
+    uid: audit-db
+    type: grafana-postgresql-datasource
+    url: db1:5432
+    user: grafana_reader
+    isDefault: true
+    editable: false
+    jsonData:
+      database: business
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+    secureJsonData:
+      password: $GRAFANA_DB_PASSWORD
