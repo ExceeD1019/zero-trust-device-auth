@@ -23,6 +23,11 @@
   - [x] WireGuard：社外の端末がVPNでつなぐと社内扱いになる
   - [x] Grafana：監査ログの可視化
   - [x] レプリケーション：DB2を2台構成にして、障害時に切り替えられる
+- [x] 6. セキュリティの見直し
+  - [x] 端末の承認制・自分への権限付与の禁止・ログインの回数制限
+  - [x] HTTPS 化・監査ログの改ざん防止
+  - [x] トークンの盗用対策（リクエストごとの端末の証明）・ロックの悪用対策・端末の鍵の暗号化
+  - [x] 本当の接続元IP（トンネル経由）・保管庫（追記のみ）への控えと暗号化バックアップ・脆弱性スキャン
 
 ## 構成
 
@@ -46,6 +51,10 @@
                          権限/監査ログ/メモ    編集用の読み取り      （読み取り専用）
                               │
                            Grafana（監査ログのダッシュボード）
+
+  [保管庫 vault 172.30.3.0/24・DB や API からは届かない]
+        運用（ops）──▶ 保管庫（vault）   ← 監査ログの控えと、暗号化したバックアップ。追記と読み出しだけ
+        └ DB1・DB2 を読むだけのユーザーで、5分ごとに照合・6時間ごとにバックアップ
 ```
 
 ## DB2（機密）のアクセスルール
@@ -94,8 +103,42 @@
 | 社外 | 端末の鍵の署名 ＋ パスワード |
 
 - 社内でも毎回署名を検証する（「社内だから無条件に通す」はしない）
-- 社内で鍵だけにしているのは、社内に入るには物理的な入館が必要で、そこで一段階の確認が済んでいると考えるため。社内に侵入され、さらに端末を盗まれた場合は鍵だけで入れてしまうが、これは利便性とのトレードオフとして許容する
+- 社内で鍵だけにしているのは、社内に入るには物理的な入館が必要で、そこで一段階の確認が済んでいると考えるため
+- 端末ごと盗まれた場合に備えて、CLI の秘密鍵は**パスフレーズで暗号化**して保存する（パスフレーズはサーバーに送らない、端末の中だけの確認）。ブラウザの鍵は取り出し不可で保存している。本番では、端末の PIN や生体認証（WebAuthn・TPM）と組み合わせる
 - **社内で鍵だけでログインしたトークンを社外に持ち出して使うと、拒否してパスワード付きの再ログインを求める**（パスワード確認をすり抜けられないように）
+
+## トークンの盗用対策（リクエストごとの端末の証明）
+
+トークンは「持っている人なら誰でも使える」もの（Bearer トークン）なので、それだけだと盗まれたら有効期限まで使われてしまう。
+そこで、**ログイン後のすべてのリクエストに、端末の秘密鍵で署名した「端末の証明」を付けさせる**（OAuth の DPoP と同じ考え方）。
+
+```
+X-Device-Proof: <UNIX時刻>:<使い捨てID>:<署名>
+署名する内容:   device-proof-v1|<メソッド>|<パス>|<時刻>|<使い捨てID>|<トークンのSHA-256>
+```
+
+| 攻撃 | 結果 |
+|---|---|
+| トークンだけを盗んで使う | 401（`proof_missing`）。秘密鍵は端末から取り出せない |
+| 盗聴した証明を、そのまま送り直す | 401（`proof_replayed`）。使い捨てIDは1回しか使えない |
+| 証明を別のパスやメソッドに付け替える | 401（`bad_proof`） |
+| 古い証明を使う | 401（`proof_expired`）。時刻のずれは120秒まで |
+| 別の端末のトークンに、自分の鍵の証明を付ける | 401（`bad_proof`）。トークンを発行した端末の鍵でしか通らない |
+
+拒否はすべて監査ログ（`session.use` / denied）に残る。
+
+## 総当たり対策と、ロックの悪用対策
+
+失敗が続いたアカウントはロックするが、それを他人が「わざと失敗して本人を締め出す」のに使えないようにしている。
+
+| 対象 | 数え方 | 他人に悪用されるか |
+|---|---|---|
+| nginx | 接続元IPごとに、ログイン・端末登録は 1分20回（まとめて10回）まで | 攻撃者のIPだけが止まる |
+| 端末登録（パスワードだけで試せる） | 同じユーザー名 × 同じ接続元IP で 15分に5回失敗したら、そのIPからの登録を止める。IPを変えながらの総当たりは、ユーザー名全体で 15分に20回で止める | 止まるのは「登録」だけ。本人のログインは止まらない |
+| ログイン | **承認済み端末の正しい署名が通ったあとの**パスワード違いだけを数え、15分に5回でロック | 端末の鍵がない人はここまで来られないので、他人はロックできない（偽の署名を何回送っても数えない） |
+
+- Cloudflare トンネル経由のときも、nginx が本当の接続元IP（`CF-Connecting-IP`）を使うので、スマホ利用者どうしで制限を共有しない（下の「HTTPS」の節）
+- パスワードが漏れた・人に見られたときは `docker compose exec api python -m app.set_password <ユーザー>` で変える。変えると、そのユーザーの発行済みトークンもすべて無効になる
 
 ## 社外からVPN（WireGuard）でつなぐ
 
@@ -165,15 +208,56 @@ db2 を戻す     db2 (複製) ◀══ db2b (プライマリ)    … 役割が
 | APIのDBユーザーを分ける | APIはスーパーユーザーではなく `api` ユーザーでつなぐ。監査ログには SELECT と INSERT しかできない | APIの乗っ取り |
 | 追記専用 | UPDATE・DELETE・TRUNCATE をトリガーで拒否。日時・id も書き込み時にDBが決める（過去の日時で書き込めない） | うっかり・普通の操作 |
 | ハッシュチェーン | 各行に「1つ前の行のハッシュ＋自分の内容」の SHA-256 を付ける。1行でも書き換えたり消したりすると、つながりが切れる | トリガーを外して書き換える人 |
-| DBの外の控え | `scripts/audit-verify.sh` が、チェーンの末尾のハッシュをDBの外（`audit-anchors.log`）に控え、次回照合する | チェーンを全部つなぎ直す人 |
+| DBの外の控え | 運用コンテナ（`ops`）が5分ごとに、チェーンの末尾のハッシュを**保管庫（`vault`）**に控え、過去の控えと照合する | チェーンを全部つなぎ直す人・DBの管理者 |
 
 ```bash
-scripts/audit-verify.sh    # チェーンの検査 → 控えとの照合 → 今の末尾を控える（NG なら終了コード 1）
+scripts/audit-verify.sh            # 今すぐ照合する（チェーンの検査 → 保管庫の控えとの照合 → 今の末尾を控える。NG なら終了コード 1）
+docker compose logs ops            # 定期実行の結果
 ```
 
 - Grafana のダッシュボードにも「改ざんチェック」を表示している（0 なら異常なし）
-- 本番では、控えを別のサーバーや書き換えできないストレージ（WORM）、SIEM に送る。このデモではローカルのファイル
+- 照合に使うDBユーザー（`ops`）は読むだけで、何も書けない
 - 既存のDBに後から入れるとき：`docker compose exec -T db1 psql -U app -d business < db/db1/audit-chain.sql` と `docker compose exec -T db1 bash < db/db1/zz-api-role.sh`（`.env` に `DB1_API_PASSWORD` を足してから）
+
+### 保管庫（vault）
+
+監査ログの控えとバックアップを、DB・API とは**別の場所**に置くための、追記専用の保管庫（`vault/vault.py`）。
+
+- できるのは「追加」と「読み出し」だけ。**上書き・削除の API がそもそも無い**（上書きは 409、DELETE は 501）
+- DB・API とは別のネットワーク（`vault`）にいて、届くのは運用コンテナ（`ops`）だけ。API が乗っ取られても届かない
+- バックアップの保管期限（30日）は保管庫自身が守る。外から消す手段はない（最新3件は期限を過ぎても残す）
+- 読み取り専用のファイルシステム・一般ユーザー・権限なし（`cap_drop: ALL`）で動かす
+- 限界：このデモでは同じPCの Docker の中にあるので、**PCの管理者や、保管庫のコンテナの中に入れる人は消せる**（実際に試すと消せた）。本番では、S3 の Object Lock（コンプライアンスモード）や Azure の不変ストレージのように、管理者でも期限まで消せないストレージを**別のアカウント**に用意して使う
+
+## バックアップ
+
+DB2 のレプリケーションは障害に強くするためのもので、**バックアップではない**（間違えて消すと、複製からも消える）。別にバックアップを取る。
+
+- 運用コンテナ（`ops`）が6時間ごとに DB1・DB2 を `pg_dump` し、**age で暗号化**して保管庫に送る（DB2 は複製から読み、プライマリに負荷をかけない）
+- 暗号化には**公開鍵だけ**を使う。`ops` も保管庫も、バックアップを復号できない。復号用の秘密鍵（`backup-keys/backup.key`）は復元のときだけ使い、本番ではオフラインで保管する
+- 「戻せることを確かめていないバックアップは、バックアップではない」ので、復元テストを用意した。保管庫から最新のものを取り出して復号し、使い捨ての PostgreSQL に復元して中身（件数・監査ログのハッシュチェーン）を確かめる。本物の DB には触らない
+
+```bash
+docker compose exec ops backup.sh                                         # 今すぐバックアップ
+docker compose run --rm -T ops restore-test.sh db1 < backup-keys/backup.key   # 復元テスト（秘密鍵は標準入力で渡し、コンテナには置かない）
+docker compose run --rm -T ops restore-test.sh db2 < backup-keys/backup.key
+```
+
+## 脆弱性スキャンとイメージの固定（サプライチェーン）
+
+- 使うコンテナイメージは、タグではなく**ハッシュ（digest）で固定**する（`nginx:1.30-alpine@sha256:...`）。同じタグの中身が後から差し替えられても、知らないうちに変わらない
+- **Trivy** で全イメージ（自分でビルドするものも含む）をスキャンし、修正版が出ている HIGH / CRITICAL があれば失敗にする。設定ミスと、秘密情報（パスワード・鍵）の書き込みもスキャンする
+- 見つかったものへの対応：
+  - 古いバージョンを上げた（nginx 1.27 → 1.30、Grafana 11 → 13、cloudflared、Alpine 3.20 → 3.24、Pillow・cryptography・FastAPI）
+  - 公式イメージの OS パッケージに修正版が出ていれば、ビルド時に当てる（`apk upgrade` / `apt-get upgrade`）
+  - PostgreSQL の公式イメージに入っている `gosu`（古い Go で作られている）を、OS 標準の `setpriv` を使う小さなスクリプトに置き換えた
+  - 上流（Grafana・cloudflared）の中にあって直せないものは、理由と**期限つき**で `.trivyignore.yaml` に書いて受け入れる。期限が来たら、また検出されて見直す
+- GitHub Actions（`.github/workflows/security.yml`）で、push・プルリクエスト・毎週月曜に同じスキャンを実行する。Actions もコミットのハッシュで固定し、権限は読み取りだけ。Dependabot が更新をプルリクエストで知らせる
+
+```bash
+scripts/scan.sh            # 全イメージの脆弱性
+scripts/scan.sh config     # 設定ミス・秘密情報
+```
 
 ## HTTPS
 
@@ -185,20 +269,24 @@ nginx の入口はすべて HTTPS（`https://localhost:8443`、コンテナか�
 - CLI・VPN端末・Cloudflare トンネルは、ローカルCAで nginx の証明書を**検証してから**つなぐ（検証を省略しない）
 - HSTS（以後HTTPSを強制）は、localhost 以外の名前で来たときだけ付ける。ブラウザの HSTS はポートを区別しないため、localhost に付けるとこのPCの他の開発環境まで HTTPS を強制してしまう
 - nginx より内側（API・DB・Grafana の通信）は、外とつながらない内部ネットワークだけを通るので平文のまま。本番では内部も暗号化（mTLS など）を検討する
+- **Cloudflare の無料トンネルは、Cloudflare のところで一度暗号が解かれる**（スマホ → Cloudflare と、Cloudflare → nginx が別々の HTTPS）。動作確認には十分だが、本物の機密データを流すなら、自分で最後まで暗号を保てる経路（VPN）を使う
+- トンネル経由の通信は、トンネルのコンテナ（172.30.2.30）から来たときだけ `CF-Connecting-IP`（スマホの本当のIP）を信用して、監査ログ・回数制限に使う。他の相手が同じヘッダーを送っても無視する。トンネル経由なら、名乗ったIPに関係なく必ず社外として扱う
 
 ## 技術スタック
 
 | 役割 | 技術 |
 |---|---|
-| 入口（リバースプロキシ） | nginx 1.27 |
+| 入口（リバースプロキシ） | nginx 1.30 |
 | 認証サーバー（API） | Python 3.12 / FastAPI |
 | 端末の鍵 | Ed25519（`cryptography` ライブラリ） |
 | 画像化 | Pillow ＋ IPAゴシック |
 | クライアント | Python製CLI（コンテナで実行）／ Web版（素のHTML/JS・WebCrypto） |
 | DB | PostgreSQL 16 × 2 |
 | VPN | WireGuard（Alpine Linux ＋ `wireguard-tools`、`iptables` で転送を制限） |
-| 監視 | Grafana 11（PostgreSQL をデータソースにしたダッシュボード、プロビジョニングで自動設定） |
+| 監視 | Grafana 13（PostgreSQL をデータソースにしたダッシュボード、プロビジョニングで自動設定） |
 | 冗長化 | PostgreSQL ストリーミングレプリケーション（`pg_basebackup`、libpq のマルチホスト接続） |
+| バックアップ | `pg_dump` ＋ age（公開鍵暗号）、追記専用の保管庫（Python 標準ライブラリだけで作成） |
+| 脆弱性スキャン | Trivy、GitHub Actions、Dependabot |
 | 実行環境 | Docker Compose（Windows 11 + WSL2 Ubuntu） |
 
 ## 環境構築
@@ -212,8 +300,9 @@ nginx の入口はすべて HTTPS（`https://localhost:8443`、コンテナか�
 ```bash
 cp .env.example .env        # .env のパスワードを好きな値に変える
 scripts/gen-certs.sh        # HTTPS用の証明書（ローカルCA＋nginxの証明書）を certs/ に作る
+scripts/gen-backup-key.sh   # バックアップ暗号化用の鍵（秘密鍵は backup-keys/、公開鍵は .env に入る）
 docker compose up -d --build
-docker compose ps           # nginx / api / db1 / db2 / db2b / vpn / grafana が動いていればOK
+docker compose ps           # nginx / api / db1 / db2 / db2b / vpn / grafana / vault / ops が動いていればOK
 ```
 
 PCのブラウザで証明書の警告を出さないようにするには、作ったCAを信頼させる（このPCのユーザーだけに入る。管理者権限は不要）：
@@ -230,6 +319,8 @@ certutil -user -delstore Root "Device Auth Demo Local CA"   # 外す
 docker compose exec api python -m app.create_user alice --admin   # 最初の管理者
 docker compose exec api python -m app.create_user bob
 # password: と出るので入力（画面には表示されない）
+
+docker compose exec api python -m app.set_password bob             # パスワードの変更（ログイン中のトークンも無効になる）
 ```
 
 ### 4. 端末を登録してログインする（端末側）
@@ -242,6 +333,8 @@ docker compose exec api python -m app.create_user bob
 | `remote` | 社外ネットワーク |
 
 `-e DEVICE=<名前>` で、どの端末として動くかを選ぶ（鍵は `client/keys/<名前>/` に保存される）。
+秘密鍵はパスフレーズで暗号化して保存する（`keygen` のときに決める）。毎回の入力を省くときは `-e KEY_PASSPHRASE=...` で渡す。
+暗号化する前に作った古い鍵は `protect-key` で暗号化できる（鍵そのものは同じなので、登録し直す必要はない）。
 
 **新しい端末は承認制**。登録しただけではログインできず、管理者か、本人の承認済みの別端末で承認して初めて使える。
 最初の1台（まだ承認済みの端末を持っていない人）は、サーバー側のコマンドで承認する。
@@ -304,11 +397,9 @@ docker compose run --rm -e DEVICE=alice office audit                        # �
 スマホから試すときは、Cloudflare の一時トンネルで公開する。**トンネルは必ず社外ネットワーク側に置く**（社内側に置くと、インターネットからのアクセスがすべて社内扱いになってしまう）。
 
 ```bash
-docker run -d --name demo-tunnel --network device-auth_outside -v "$(pwd)/certs/ca.crt:/ca.crt:ro" \
-  cloudflare/cloudflared:2024.12.2 tunnel --no-autoupdate \
-  --url https://nginx:443 --origin-ca-pool /ca.crt --origin-server-name nginx   # トンネル→nginx もHTTPS（CAで検証）
-docker logs demo-tunnel 2>&1 | grep trycloudflare.com   # 表示されたURLの /app/ をスマホで開く
-docker rm -f demo-tunnel                                  # 確認が終わったら必ず止める
+docker compose --profile tunnel up -d tunnel                  # トンネル→nginx もHTTPS（ローカルCAで検証）
+docker compose logs tunnel 2>&1 | grep trycloudflare.com     # 表示されたURLの /app/ をスマホで開く
+docker compose --profile tunnel rm -sf tunnel                 # 確認が終わったら必ず止める
 ```
 
 ### 7. VPN（WireGuard）で社外からつなぐ
@@ -349,6 +440,19 @@ scripts/db2-rejoin.sh db2 --yes    # 外したノードのデータを消し、�
 > `docker compose up -d db2` → `docker compose exec -T -u postgres db2 bash < db/db2/zz-replication.sh` →
 > `docker compose exec -T db2 psql -U owner -d confidential -c "SELECT pg_reload_conf()"` → `docker compose up -d`
 
+### 10. 前のバージョンから更新するとき（DBを作り直さない場合）
+
+新しい表・DBユーザーは、DBを新しく作るときには自動で作られる。既存のDBには一度だけ手で入れる：
+
+```bash
+scripts/gen-backup-key.sh                     # .env に BACKUP_RECIPIENT が入る。OPS_DB_PASSWORD と VAULT_TOKEN も .env に足しておく
+docker compose exec -T db1 psql -U app -d business < db/db1/migrations/001-request-proofs.sql   # 端末の証明
+set -a; . ./.env; set +a
+docker compose exec -T -e OPS_DB_PASSWORD="$OPS_DB_PASSWORD" db1 bash < db/db1/zz-ops-role.sh
+docker compose exec -T -e OPS_DB_PASSWORD="$OPS_DB_PASSWORD" <DB2のプライマリ> bash < db/db2/zz-ops-role.sh   # scripts/db2-status.sh で確認
+docker compose up -d --build
+```
+
 ### 停止・リセット
 ```bash
 docker compose down        # 停止（データは残る）
@@ -382,6 +486,8 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | POST | /auth/challenge | なし | ログイン1段目：チャレンジ発行 |
 | POST | /auth/verify | 署名（社外ならパスワードも） | ログイン2段目：トークン発行（30分有効） |
 | GET | /me | トークン | 自分の権限・接続元 |
+
+「トークン」と書いたものは、すべて `Authorization: Bearer <トークン>` と `X-Device-Proof`（端末の証明）の両方が必要。
 | GET | /db1/notes | トークン | 業務メモ一覧 |
 | POST | /db1/notes | トークン | 業務メモ作成 |
 | GET | /db2/docs | トークン | 機密文書一覧（画像） |
@@ -432,10 +538,7 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 - 最初の管理者は、サーバーに直接入れる人がコマンドで作る（APIでは作れない）。管理者は自分の `admin` 権限を外せない（誰も管理できなくなるのを防ぐため）
 - **新しい端末は承認制**。以前は「パスワードだけで端末を登録できる」ため、パスワードを盗めば攻撃者が自分の鍵を登録して入れた（端末の鍵という2つ目の要素が、実質パスワード1つに崩れていた）。今は、管理者か本人の承認済みの別端末が承認するまでログインできない。身に覚えのない承認待ちは、パスワード漏れの合図にもなる
 - **管理者は自分に権限を付与できない**（別の管理者が行う）。以前は自分に `db2_editor` を付ければ、社外からの申請・承認を通さずに社内から直接編集できた
-- **ログインの回数制限は2段**：
-  - nginx：接続元IPごとに、ログイン・端末登録は 1分20回（まとめて10回）まで。超えたら 429
-  - API：同じユーザー名で 15分に5回失敗したら、15分ロック（429）。存在しないユーザー名でも同じ動きなので、ロックからユーザーの有無はわからない。ロックの判定には監査ログの失敗記録を使う
-  - 注意：アカウントのロックは、攻撃者がわざと失敗してロックさせる嫌がらせ（DoS）に使われうる。期間を短く（15分）して影響を抑えている。Cloudflare トンネル経由の利用者は全員が同じ接続元に見えるので、IPごとの制限を共有する
+- **ログインの回数制限**は「総当たり対策と、ロックの悪用対策」の節を参照。存在しないユーザー名でも同じ動きなので、ロックからユーザーの有無はわからない。ロックの判定には監査ログの失敗記録を使う
 
 ### DB2（機密）
 - APIはDB2に、閲覧用（SELECTだけ）と書き込み用の**別々のDBユーザー**で接続する。閲覧の処理にバグがあっても、DBの側で書き込みが拒否される
@@ -548,6 +651,29 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | 1つのIPからログインを40回連打 | 最初の11回だけ通り、残りは nginx が 429 |
 | Web画面：登録 → 承認待ちでログイン失敗 → 別のブラウザから承認 → ログイン → 失効 | 承認待ちでは案内つきのエラー。失効させると、その端末は次の操作でログイン画面に戻る |
 
+### セキュリティ見直し（2回目）
+| ケース | 結果 |
+|---|---|
+| 盗んだトークンだけで API を呼ぶ（CLI・ブラウザ） | 401 `proof_missing` |
+| 正しい証明をもう一度送る／別のパス・メソッドに付け替える／10分前の時刻 | 401 `proof_replayed` ／ `bad_proof` ／ `proof_expired` |
+| 別の端末の鍵で証明を作る、他の端末のトークンを流用する | 401 `bad_proof` |
+| CLI・Web・VPN の通常の操作（DB1・DB2の画像・端末の承認など） | 証明つきで、すべて今までどおり動く |
+| 攻撃者が他人の端末IDで偽の署名を10回送る → 本人がログイン | 本人はロックされずにログインできる |
+| 攻撃者が1つのIPからパスワード総当たり（端末登録） | 6回目から 429。別のIPからの本人の登録は通る |
+| 本人の端末で、パスワードを5回間違える | 6回目は 429（総当たり対策はそのまま） |
+| 暗号化した鍵を、パスフレーズ違いで使う | 「パスフレーズが違います」で止まる |
+| パスワードを変更（12文字未満は拒否） | 変更前のトークンはすべて 401 |
+| トンネルから `CF-Connecting-IP: 203.0.113.7` | 監査ログの接続元が 203.0.113.7（社外） |
+| トンネルから社内のIPを名乗る | IPは記録されるが、必ず社外扱い |
+| トンネル以外の相手が `CF-Connecting-IP`・`X-Real-IP` を偽る | 無視され、実際の接続元IPが使われる |
+| 保管庫：上書き／削除／トークン違い／パスを抜ける／形式違いの控え | 409 ／ 501 ／ 401 ／ 404 ／ 400 |
+| API のコンテナから保管庫へ | 名前解決もできず、届かない |
+| 控えた行を書き換えて、そこから後ろのチェーンをすべてつなぎ直す | チェーン検査はすり抜けるが、保管庫の控えと一致せず NG |
+| バックアップ → 使い捨てのDBに復元 | DB1（件数・監査ログのチェーンOK）、DB2（文書数）ともに復元できる |
+| 復元テストを秘密鍵なしで実行 | 復号できず止まる |
+| Trivy：全イメージ（修正版がある HIGH / CRITICAL）・設定・秘密情報 | すべて OK（受け入れたものは期限つきで `.trivyignore.yaml`） |
+| gosu を置き換えた PostgreSQL を新しく初期化 | 起動し、postgres ユーザー（uid 999）で動く |
+
 ### 監査ログの改ざん防止
 | ケース | 結果 |
 |---|---|
@@ -557,7 +683,7 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | 過去の日時を指定して書き込む | 日時はDBが現在時刻で上書き |
 | トリガーを外して「拒否」を「許可」に書き換え | 検査で `row modified` |
 | さらにその行のハッシュも計算し直す | 次の行で `chain broken` |
-| 書き換えた行から後ろのチェーンを全部つなぎ直す | チェーン検査はすり抜けるが、DBの外の控えと一致せず NG |
+| 書き換えた行から後ろのチェーンを全部つなぎ直す | チェーン検査はすり抜けるが、保管庫の控えと一致せず NG |
 | 40件を同時に書き込む | チェーンの順番は崩れず、検査OK |
 | 新しくDBを作る | 初期化スクリプトが順に動き、最初の行からチェーンがつながる |
 

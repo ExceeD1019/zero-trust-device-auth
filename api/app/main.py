@@ -1,5 +1,7 @@
 import os
+import re
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -15,6 +17,7 @@ from .security import (
     challenge_message,
     new_token,
     parse_public_key,
+    proof_message,
     verify_password,
     verify_signature,
 )
@@ -35,8 +38,13 @@ def db_unavailable(request: Request, exc: psycopg.OperationalError):
 AUTH_FAILED = HTTPException(status_code=401, detail="authentication failed")
 AUTH_LOCKED = HTTPException(status_code=429, detail="too many failed attempts; try again later")
 
-# アカウント単位のロック：同じユーザー名で一定時間に何回も失敗したら、しばらく受け付けない
+# 失敗が続いたときのロック（総当たり対策）。他人が「わざと失敗して本人を締め出す」のに使えないよう、2種類に分ける
+#   ・端末登録（パスワードだけで試せる）… 同じユーザー名×同じ接続元IP で数える。
+#     別のIPからの失敗では本人はロックされない。IPを変えながらの総当たりは、ユーザー名全体の上限で止める（登録だけを止める）
+#   ・ログイン … 承認済み端末の正しい署名が通ったあとのパスワード違いだけを数える。
+#     端末の鍵を持たない人はここまで来られないので、他人がログインをロックすることはできない
 LOCKOUT_THRESHOLD = int(os.environ.get("LOCKOUT_THRESHOLD", "5"))
+REGISTER_ACCOUNT_THRESHOLD = int(os.environ.get("REGISTER_ACCOUNT_THRESHOLD", "20"))
 LOCKOUT_WINDOW = timedelta(minutes=int(os.environ.get("LOCKOUT_MINUTES", "15")))
 
 
@@ -79,12 +87,22 @@ class DecisionIn(BaseModel):
 
 # ---------------------------------------------------------------- 認証まわり
 
-def locked_out(conn, username: str) -> bool:
-    """直近の失敗回数（ログイン・端末登録）でロック中かを判断する。
-    存在しないユーザー名でも同じように数えるので、ロックの有無からユーザーの存在はわからない。"""
+def register_locked(conn, username: str, ip: str) -> bool:
+    """端末登録のロック。存在しないユーザー名でも同じように数えるので、ロックの有無からユーザーの存在はわからない。"""
+    row = conn.execute(
+        """SELECT count(*) FILTER (WHERE ip = %s) AS same_ip, count(*) AS total FROM audit_logs
+           WHERE username = %s AND action = 'device.register' AND result = 'failed'
+             AND at > now() - %s""",
+        (ip, username, LOCKOUT_WINDOW),
+    ).fetchone()
+    return row["same_ip"] >= LOCKOUT_THRESHOLD or row["total"] >= REGISTER_ACCOUNT_THRESHOLD
+
+
+def login_locked(conn, username: str) -> bool:
+    """ログインのロック。数えるのは「署名は正しいのにパスワードが違う」失敗だけ。"""
     row = conn.execute(
         """SELECT count(*) AS n FROM audit_logs
-           WHERE username = %s AND result = 'failed' AND action IN ('login', 'device.register')
+           WHERE username = %s AND action = 'login' AND result = 'failed' AND target = 'bad_password'
              AND at > now() - %s""",
         (username, LOCKOUT_WINDOW),
     ).fetchone()
@@ -122,7 +140,7 @@ def register_device(req: DeviceRegisterRequest, request: Request):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     with connect_db1() as conn:
-        if locked_out(conn, req.username):
+        if register_locked(conn, req.username, ip):
             audit(ip=ip, network=network, username=req.username, action="device.register",
                   target="locked", result="denied")
             raise AUTH_LOCKED
@@ -151,7 +169,7 @@ def create_challenge(req: ChallengeRequest, request: Request):
     """ログイン1段目：使い捨てのランダム値（nonce）を発行する。"""
     ip, network = network_of(request)
     with connect_db1() as conn:
-        if locked_out(conn, req.username):
+        if login_locked(conn, req.username):
             raise AUTH_LOCKED
         device = conn.execute(
             """SELECT d.id, d.approved_at FROM devices d JOIN users u ON u.id = d.user_id
@@ -206,7 +224,7 @@ def verify_challenge(req: VerifyRequest, request: Request):
 
         if ch is None:
             fail("invalid_challenge")
-        if locked_out(conn, ch["username"]):
+        if login_locked(conn, ch["username"]):
             audit(ip=ip, network=network, action="login", target="locked", result="denied",
                   username=ch["username"], device_id=ch["device_id"])
             raise AUTH_LOCKED
@@ -235,18 +253,54 @@ def verify_challenge(req: VerifyRequest, request: Request):
     return {"token": token, "expires_at": expires_at.isoformat(), "network": network}
 
 
+# リクエストごとの「端末の証明」（X-Device-Proof: <UNIX時刻>:<使い捨てID>:<署名>）。
+# トークンは持っている人なら誰でも使える（Bearer）ので、それだけだと盗まれたら期限まで使われてしまう。
+# 毎回「その端末の秘密鍵」で署名させることで、トークンだけ盗んでも使えないようにする（DPoP と同じ考え方）
+PROOF_WINDOW = int(os.environ.get("PROOF_WINDOW_SECONDS", "120"))   # 端末とサーバーの時計のずれの許容
+JTI_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
+def check_proof(conn, request: Request, token: str, public_key: str) -> str | None:
+    """問題なければ None、だめなら理由を返す。"""
+    parts = request.headers.get("x-device-proof", "").split(":")
+    if len(parts) != 3:
+        return "proof_missing"
+    ts, jti, signature = parts
+    if not ts.isdigit() or abs(time.time() - int(ts)) > PROOF_WINDOW:
+        return "proof_expired"
+    if not JTI_PATTERN.fullmatch(jti):
+        return "proof_malformed"
+    # 署名の対象は、端末が実際に送ったパス（nginx はそのまま中継する）
+    path = request.scope["raw_path"].decode("latin-1")
+    if request.scope["query_string"]:
+        path += "?" + request.scope["query_string"].decode("latin-1")
+    if not verify_signature(public_key, proof_message(request.method, path, ts, jti, token), signature):
+        return "bad_proof"
+    # 同じ証明は1回しか使えない（盗聴した通信をそのまま再送されても通らない）
+    used = conn.execute(
+        "INSERT INTO request_proofs (jti, expires_at) VALUES (%s, now() + %s) ON CONFLICT DO NOTHING",
+        (jti, timedelta(seconds=PROOF_WINDOW * 2)),
+    ).rowcount
+    if not used:
+        return "proof_replayed"
+    if secrets.randbelow(100) == 0:   # ときどき期限切れの記録を掃除する
+        conn.execute("DELETE FROM request_proofs WHERE expires_at < now()")
+    return None
+
+
 def current_user(request: Request, authorization: str = Header(default="")) -> dict:
     """毎リクエストでトークン・端末・ネットワークを検証する（ゼロトラスト）。
     ・トークンを発行した端末が失効していたら無効
     ・社内で鍵だけでログインしたトークンを社外で使おうとしたら、パスワード付きで再ログインを求める
-    ・権限とネットワークはログイン時ではなく、毎回その時点の値を使う"""
+    ・権限とネットワークはログイン時ではなく、毎回その時点の値を使う
+    ・毎回、トークンを発行した端末の鍵での署名（端末の証明）を求める"""
     ip, network = network_of(request)
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
         raise HTTPException(status_code=401, detail="missing bearer token")
     with connect_db1() as conn:
         user = conn.execute(
-            """SELECT u.id, u.username, s.device_id, s.password_verified FROM sessions s
+            """SELECT u.id, u.username, s.device_id, s.password_verified, d.public_key FROM sessions s
                JOIN users u ON u.id = s.user_id
                JOIN devices d ON d.id = s.device_id
                WHERE s.token = %s AND s.expires_at > now()
@@ -255,6 +309,11 @@ def current_user(request: Request, authorization: str = Header(default="")) -> d
         ).fetchone()
         if user is None:
             raise HTTPException(status_code=401, detail="invalid or expired token")
+        problem = check_proof(conn, request, token, user.pop("public_key"))
+        if problem:
+            audit(ip=ip, network=network, username=user["username"], device_id=user["device_id"],
+                  action="session.use", target=problem, result="denied")
+            raise HTTPException(status_code=401, detail=f"device proof rejected ({problem})")
         roles = conn.execute(
             "SELECT role FROM user_roles WHERE user_id = %s", (user["id"],)
         ).fetchall()

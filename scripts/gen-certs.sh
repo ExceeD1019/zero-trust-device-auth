@@ -14,7 +14,7 @@ if [ -f certs/server.crt ] && [ "${1:-}" != "--force" ]; then
 fi
 mkdir -p certs
 
-MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd)/certs:/out" alpine:3.20 sh -euc '
+MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd)/certs:/out" "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf" sh -euc '
 apk add -q --no-cache openssl >/dev/null
 cd /out
 umask 077

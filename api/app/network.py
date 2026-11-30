@@ -10,6 +10,8 @@ import os
 from fastapi import Request
 
 TRUSTED_PROXY = os.environ["TRUSTED_PROXY"]
+# Cloudflareトンネルのコンテナ。ここを通ってきた通信は、名乗ったIPに関係なく必ず社外として扱う（念のための二重チェック）
+TUNNEL_IPS = {ip.strip() for ip in os.environ.get("TUNNEL_IPS", "").split(",") if ip.strip()}
 INTERNAL_NETWORKS = [
     ipaddress.ip_network(n.strip()) for n in os.environ["INTERNAL_NETWORKS"].split(",")
 ]
@@ -37,4 +39,7 @@ def classify(ip: str) -> str:
 
 def network_of(request: Request) -> tuple[str, str]:
     ip = client_ip(request)
+    peer = request.client.host if request.client else ""
+    if peer == TRUSTED_PROXY and request.headers.get("x-edge-ip", "") in TUNNEL_IPS:
+        return ip, OUTSIDE
     return ip, classify(ip)

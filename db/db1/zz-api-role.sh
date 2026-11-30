@@ -10,6 +10,7 @@ GRANT CONNECT ON DATABASE business TO api;
 GRANT USAGE ON SCHEMA public TO api;
 GRANT SELECT, INSERT, UPDATE, DELETE
     ON users, user_roles, devices, challenges, sessions, notes, edit_requests TO api;
+GRANT SELECT, INSERT, DELETE ON request_proofs TO api;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO api;
 GRANT SELECT, INSERT ON audit_logs TO api;
 SQL

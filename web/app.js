@@ -70,10 +70,27 @@ class ApiError extends Error {
   constructor(status, detail) { super(`${status}: ${detail}`); this.status = status; }
 }
 
+// リクエストごとに端末の鍵で署名した「端末の証明」を作る（api/app/security.py の proof_message と対応）。
+// トークンを盗まれても、この端末の秘密鍵（取り出し不可）がなければ使えない
+async function deviceProof(method, path, token) {
+  const pair = await idbGet("keypair");
+  const url = new URL(path, location.href);   // ブラウザが実際に送るパス（日本語などはエンコードされる）
+  const ts = Math.floor(Date.now() / 1000);
+  const jti = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const tokenHash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)))]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+  const message = new TextEncoder().encode(
+    `device-proof-v1|${method}|${url.pathname}${url.search}|${ts}|${jti}|${tokenHash}`);
+  return `${ts}:${jti}:${toBase64(await crypto.subtle.sign({ name: "Ed25519" }, pair.privateKey, message))}`;
+}
+
 async function api(method, path, body, { image = false } = {}) {
   const headers = { "Content-Type": "application/json" };
   const token = getToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+    headers["X-Device-Proof"] = await deviceProof(method, path, token);
+  }
   const res = await fetch(path, {
     method,
     headers,

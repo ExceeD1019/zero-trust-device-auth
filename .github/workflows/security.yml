@@ -1,0 +1,35 @@
+# セキュリティの自動チェック（push・プルリクエスト・毎週月曜の朝）
+#   ・設定ミスと秘密情報（パスワード・鍵）の書き込み
+#   ・全コンテナイメージの脆弱性（修正版が出ている HIGH / CRITICAL）
+# 中身は手元と同じ scripts/scan.sh。受け入れたものは .trivyignore.yaml（期限つき）
+name: security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 21 * * 0"   # 毎週月曜 6:00（日本時間）。コードを変えていなくても、新しい脆弱性は見つかる
+  workflow_dispatch:
+
+permissions:
+  contents: read   # このワークフローに与える権限は「読むだけ」
+
+jobs:
+  config-and-secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1（タグではなくコミットで固定）
+        with:
+          persist-credentials: false
+      - run: ./scripts/scan.sh config
+
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/scan.sh

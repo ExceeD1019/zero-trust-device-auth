@@ -41,6 +41,17 @@ def challenge_message(challenge_id: str, nonce: str) -> bytes:
     return f"device-auth-v1|{challenge_id}|{nonce}".encode()
 
 
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def proof_message(method: str, path: str, ts: str, jti: str, token: str) -> bytes:
+    """リクエストごとの「端末の証明」で端末が署名する内容（クライアントと同じ形式にする）。
+    メソッド・パス・時刻・使い捨てID・トークンを1つにまとめて署名させるので、
+    トークンだけを盗んでも、別のリクエストに付け替えても、同じものを再送しても通らない。"""
+    return f"device-proof-v1|{method}|{path}|{ts}|{jti}|{token_hash(token)}".encode()
+
+
 def verify_signature(public_key_pem: str, message: bytes, signature_b64: str) -> bool:
     try:
         parse_public_key(public_key_pem).verify(base64.b64decode(signature_b64), message)

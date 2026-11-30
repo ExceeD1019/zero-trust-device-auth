@@ -1,0 +1,16 @@
+# 依存の更新を週に1回プルリクエストで知らせる（イメージのハッシュ・Python ライブラリ・Actions）
+# 更新が来たら、プルリクエスト上で security ワークフロー（脆弱性スキャン）が自動で走る
+version: 2
+updates:
+  - package-ecosystem: docker
+    directories: ["/api", "/client", "/db", "/nginx", "/ops", "/vault", "/vpn"]
+    schedule: { interval: weekly }
+  - package-ecosystem: docker-compose
+    directory: "/"
+    schedule: { interval: weekly }
+  - package-ecosystem: pip
+    directories: ["/api", "/client"]
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule: { interval: weekly }

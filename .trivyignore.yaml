@@ -1,0 +1,47 @@
+# 脆弱性スキャン（scripts/scan.sh）で「受け入れる」と判断したもの。
+# 上流（Grafana・Cloudflare）のバイナリに含まれていて、このプロジェクトでは直せないものだけを書く。
+# expired_at を過ぎると、また検出される（そのたびに上流の修正版が出ていないか見直す）。
+vulnerabilities:
+  # --- Grafana 13.3.2 に同梱のプラグイン（Go の標準ライブラリ・x/net・tempo）
+  # Grafana はこのPCの 127.0.0.1 でしか待ち受けず、使うデータソースは PostgreSQL だけ（読み取り専用ユーザー）
+  - id: CVE-2026-111943
+    statement: Grafana 同梱のプラグイン。127.0.0.1 のみで公開、上流の修正待ち
+    expired_at: 2027-02-01
+  - id: CVE-2026-21728
+    statement: Grafana 同梱の Tempo データソース。未使用（プロビジョニングしていない）
+    expired_at: 2027-02-01
+  - id: CVE-2026-28377
+    statement: Grafana 同梱の Tempo データソース。未使用（プロビジョニングしていない）
+    expired_at: 2027-02-01
+  - id: CVE-2026-78667
+    statement: Grafana 同梱のプラグイン。127.0.0.1 のみで公開、上流の修正待ち
+    expired_at: 2027-02-01
+  - id: CVE-2026-78669
+    statement: Grafana 同梱のプラグイン。127.0.0.1 のみで公開、上流の修正待ち
+    expired_at: 2027-02-01
+  - id: CVE-2026-97031
+    statement: Grafana 同梱のプラグイン。127.0.0.1 のみで公開、上流の修正待ち
+    expired_at: 2027-02-01
+  # --- Grafana・cloudflared 共通（golang.org/x/net/html。HTML を解析する機能で、どちらも外部の HTML は読まない）
+  - id: CVE-2026-78661
+    statement: Grafana プラグインと cloudflared に同梱。上流の修正待ち
+    expired_at: 2027-02-01
+  # --- cloudflared（スマホ確認用のトンネル。必要なときだけ起動し、使い終わったら止める）
+  - id: CVE-2026-124851
+    statement: cloudflared のイメージ（distroless）に含まれる libzstd。トンネルは一時的にしか動かさない
+    expired_at: 2027-02-01
+  - id: CVE-2026-85091
+    statement: cloudflared のイメージ（distroless）に含まれる zlib。トンネルは一時的にしか動かさない
+    expired_at: 2027-02-01
+
+# 設定のスキャン（scripts/scan.sh config）で受け入れたもの
+misconfigurations:
+  - id: DS-0002
+    paths: [db/Dockerfile, nginx/Dockerfile, vpn/Dockerfile, client/Dockerfile]
+    statement: >-
+      root で起動する必要があるもの。PostgreSQL は起動直後に postgres ユーザーへ降格、
+      nginx は 443 番を開いたあと worker を nginx ユーザーで動かす、
+      VPN と VPN 端末は WireGuard・iptables の設定に root（NET_ADMIN）が要る。
+      root が要らない api・vault・ops は USER で一般ユーザーにしている
+  - id: DS-0026
+    statement: ヘルスチェックは docker-compose.yml 側で必要なサービス（DB）に設定している

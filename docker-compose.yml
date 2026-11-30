@@ -6,6 +6,7 @@ name: device-auth
 #   office   (172.30.1.0/24) … 社内LANのつもり。端末に割り当てるのは .128〜 の範囲だけ
 #   outside  (172.30.2.0/24) … 社外（インターネット側）のつもり
 #   backend  (172.30.0.0/24) … nginx・API・DBだけが入る裏側。外部への通信も不可
+#   vault    (172.30.3.0/24) … 保管庫と運用コンテナだけ。DB・API からは届かない
 #   VPN      (10.13.13.0/24)  … WireGuard のトンネル内のアドレス。社内として扱う
 networks:
   office:
@@ -25,6 +26,11 @@ networks:
     ipam:
       config:
         - subnet: 172.30.0.0/24
+  vault:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.3.0/24
 
 x-db2-env: &db2-env
   POSTGRES_USER: owner
@@ -33,9 +39,11 @@ x-db2-env: &db2-env
   DB2_READER_PASSWORD: ${DB2_READER_PASSWORD}
   DB2_WRITER_PASSWORD: ${DB2_WRITER_PASSWORD}
   DB2_REPLICATION_PASSWORD: ${DB2_REPLICATION_PASSWORD}
+  OPS_DB_PASSWORD: ${OPS_DB_PASSWORD}
 
 x-db2-node: &db2-node
-  image: postgres:16
+  image: device-auth-postgres:16
+  build: ./db
   entrypoint: ["bash", "/node-entrypoint.sh"]
   networks: [backend]
   healthcheck:
@@ -58,7 +66,7 @@ x-client: &client
 services:
   # 入口。社内・社外どちらのネットワークからも届き、APIへ中継する
   nginx:
-    image: nginx:1.27-alpine
+    build: ./nginx
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./web:/usr/share/nginx/html:ro   # Web版の端末クライアント
@@ -92,6 +100,7 @@ services:
       TOKEN_TTL_MINUTES: "30"
       TRUSTED_PROXY: 172.30.0.10            # この相手から来たときだけ X-Real-IP を信用する
       INTERNAL_NETWORKS: 172.30.1.128/25,10.13.13.0/24   # 社内として扱うIPの範囲（社内LAN＋VPN）
+      TUNNEL_IPS: 172.30.2.30               # Cloudflareトンネル。ここを通った通信は必ず社外
     networks: [backend]                     # APIには nginx 経由でしか届かない
     depends_on:
       db1:
@@ -120,20 +129,39 @@ services:
       office:
         ipv4_address: 172.30.1.20
 
+  # スマホ確認用の Cloudflare トンネル（必要なときだけ起動する）
+  #   docker compose --profile tunnel up -d tunnel   → docker compose logs tunnel | grep trycloudflare.com
+  #   docker compose --profile tunnel rm -sf tunnel   … 使い終わったら必ず止める
+  # IPを固定し、nginx はこのIPから来たときだけ CF-Connecting-IP（スマホの本当のIP）を信用する
+  tunnel:
+    image: cloudflare/cloudflared:2026.11.0@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate --url https://nginx:443 --origin-ca-pool /ca.crt --origin-server-name nginx
+    volumes:
+      - ./certs/ca.crt:/ca.crt:ro
+    networks:
+      outside:
+        ipv4_address: 172.30.2.30
+    depends_on:
+      - nginx
+
   db1:
-    image: postgres:16
+    image: device-auth-postgres:16
+    build: ./db
     environment:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: ${DB1_PASSWORD}
       POSTGRES_DB: business
       GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD}
       DB1_API_PASSWORD: ${DB1_API_PASSWORD}
+      OPS_DB_PASSWORD: ${OPS_DB_PASSWORD}
     volumes:
       # 初回だけ、ファイル名の順に実行される
       - ./db/db1/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - ./db/db1/audit-chain.sql:/docker-entrypoint-initdb.d/zz1-audit-chain.sql:ro   # 監査ログの改ざん防止
       - ./db/db1/zz-api-role.sh:/docker-entrypoint-initdb.d/zz2-api-role.sh:ro        # API用のユーザー
       - ./db/db1/zz-grafana.sh:/docker-entrypoint-initdb.d/zz3-grafana.sh:ro          # Grafana用の読み取り専用ユーザー
+      - ./db/db1/zz-ops-role.sh:/docker-entrypoint-initdb.d/zz4-ops-role.sh:ro        # 照合・バックアップ用（読むだけ）
       - db1-data:/var/lib/postgresql/data
     networks: [backend]
     healthcheck:
@@ -145,7 +173,7 @@ services:
   # 監査ログのダッシュボード。DB1 には audit_logs しか読めないユーザーでつなぐ
   #   PCのブラウザで http://localhost:3000 （admin / .env の GRAFANA_ADMIN_PASSWORD）
   grafana:
-    image: grafana/grafana-oss:11.3.1
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
     environment:
       GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
@@ -179,6 +207,7 @@ services:
     volumes:
       - ./db/db2/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
       - ./db/db2/zz-replication.sh:/docker-entrypoint-initdb.d/zz-replication.sh:ro
+      - ./db/db2/zz-ops-role.sh:/docker-entrypoint-initdb.d/zz-ops-role.sh:ro
       - ./db/db2/node-entrypoint.sh:/node-entrypoint.sh:ro
       - db2-data:/var/lib/postgresql/data
 
@@ -191,8 +220,42 @@ services:
     volumes:
       - ./db/db2/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
       - ./db/db2/zz-replication.sh:/docker-entrypoint-initdb.d/zz-replication.sh:ro
+      - ./db/db2/zz-ops-role.sh:/docker-entrypoint-initdb.d/zz-ops-role.sh:ro
       - ./db/db2/node-entrypoint.sh:/node-entrypoint.sh:ro
       - db2b-data:/var/lib/postgresql/data
+
+  # 追記専用の保管庫（監査ログの控え・バックアップ）。上書き・削除の API は無い
+  # DB・API とは別のネットワークにいて、届くのは ops だけ
+  vault:
+    build: ./vault
+    environment:
+      VAULT_TOKEN: ${VAULT_TOKEN}
+      RETENTION_DAYS: "30"   # バックアップの保管期限（最新3件は期限を過ぎても残す）
+      MIN_KEEP: "3"
+    volumes:
+      - vault-data:/data
+    networks: [vault]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # 運用の定期実行：監査ログの照合（5分ごと）とバックアップ（6時間ごと）
+  #   手動で:  docker compose exec ops anchor.sh / backup.sh
+  #   復元テスト: docker compose run --rm -T ops restore-test.sh db1 < backup-keys/backup.key
+  ops:
+    build: ./ops
+    environment:
+      OPS_DB_PASSWORD: ${OPS_DB_PASSWORD}
+      VAULT_TOKEN: ${VAULT_TOKEN}
+      BACKUP_RECIPIENT: ${BACKUP_RECIPIENT:-}   # age の公開鍵（暗号化だけできる。復号はできない）
+      ANCHOR_INTERVAL_SECONDS: "300"
+      BACKUP_INTERVAL_SECONDS: "21600"
+    networks: [backend, vault]
+    depends_on:
+      db1:
+        condition: service_healthy
+      vault:
+        condition: service_started
 
   # 端末役のクライアント。常駐させず、コマンドのたびに起動する
   #   社内から: docker compose run --rm office <コマンド>
@@ -222,6 +285,7 @@ services:
       - ./certs/ca.crt:/certs/ca.crt:ro
 
 volumes:
+  vault-data:
   grafana-data:
   db1-data:
   db2-data:

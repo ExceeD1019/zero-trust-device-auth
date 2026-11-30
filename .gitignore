@@ -10,3 +10,4 @@ client/out/
 vpn/data/
 audit-anchors.log
 certs/
+backup-keys/

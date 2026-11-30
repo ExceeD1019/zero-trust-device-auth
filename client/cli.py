@@ -1,10 +1,14 @@
 """端末側のCLI。鍵の生成・端末登録・ログイン・DB1/DB2の操作・権限管理を行う。
 
 秘密鍵と端末情報は /keys/<端末名>/（ホストの client/keys/<端末名>/）に保存する。秘密鍵はサーバーへ送らない。
+秘密鍵はパスフレーズで暗号化して保存する。社内では鍵だけでログインできるので、
+PCごと盗まれてもパスフレーズを知らなければ使えないようにするため（パスフレーズはサーバーには送らない）。
+毎回の入力を省くときは環境変数 KEY_PASSPHRASE で渡す。
 どの端末として動くかは環境変数 DEVICE で選ぶ（例: -e DEVICE=bob-laptop）。省略時は "default"。
 
 使い方:
-  keygen                         端末の鍵ペアを作る
+  keygen                         端末の鍵ペアを作る（秘密鍵はパスフレーズで暗号化して保存）
+  protect-key                    暗号化していない古い秘密鍵を、パスフレーズで暗号化し直す
   register <username> <端末名>    公開鍵をサーバーに登録する
   login                          鍵で署名してログインする（社外ならパスワードも聞かれる）
   me                             自分の権限・接続元ネットワークを表示
@@ -36,10 +40,13 @@
 """
 import base64
 import getpass
+import hashlib
 import json
 import os
+import secrets
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -64,6 +71,7 @@ def call(method: str, path: str, body: dict | None = None, token: str | None = N
     req.add_header("Content-Type", "application/json")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+        req.add_header("X-Device-Proof", device_proof(method, path, token))
     data = json.dumps(body).encode() if body is not None else None
     try:
         with urllib.request.urlopen(req, data, timeout=10, context=TLS) as res:
@@ -74,6 +82,16 @@ def call(method: str, path: str, body: dict | None = None, token: str | None = N
     except (urllib.error.URLError, TimeoutError) as e:
         # VPNが切れている・社内の入口に届かない、など
         sys.exit(f"error: {API_URL} に接続できません（{getattr(e, 'reason', e)}）")
+
+
+def device_proof(method: str, path: str, token: str) -> str:
+    """リクエストごとに端末の鍵で署名した「端末の証明」を作る（api/app/security.py の proof_message と対応）。
+    トークンを盗まれても、この端末の秘密鍵がなければ使えない。"""
+    ts = str(int(time.time()))
+    jti = secrets.token_hex(16)
+    message = (f"device-proof-v1|{method}|{path}|{ts}|{jti}|"
+               f"{hashlib.sha256(token.encode()).hexdigest()}").encode()
+    return f"{ts}:{jti}:{base64.b64encode(load_private_key().sign(message)).decode()}"
 
 
 def show(obj) -> None:
@@ -92,26 +110,69 @@ def token() -> str:
 
 # ------------------------------------------------------------ 鍵・登録・ログイン
 
+MIN_PASSPHRASE = 8
+
+
+def new_passphrase() -> bytes:
+    phrase = os.environ.get("KEY_PASSPHRASE")
+    if phrase is None:
+        phrase = getpass.getpass("鍵のパスフレーズ（新規）: ")
+        if getpass.getpass("鍵のパスフレーズ（確認）: ") != phrase:
+            sys.exit("2回の入力が一致しません")
+    if len(phrase) < MIN_PASSPHRASE:
+        sys.exit(f"パスフレーズは {MIN_PASSPHRASE} 文字以上にしてください")
+    return phrase.encode()
+
+
+def save_private_key(key: Ed25519PrivateKey, passphrase: bytes) -> None:
+    # PKCS#8 の暗号化（パスフレーズから鍵を作って AES-256 で暗号化する）
+    PRIVATE_KEY.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(passphrase),
+    ))
+    PRIVATE_KEY.chmod(0o600)  # 持ち主以外は読めないようにする
+
+
 def cmd_keygen() -> None:
     if PRIVATE_KEY.exists():
         sys.exit(f"[{DEVICE}] 鍵はすでにあります（作り直す場合は client/keys/{DEVICE}/ を消してください）")
+    passphrase = new_passphrase()
     KEY_DIR.mkdir(parents=True, exist_ok=True)
-    key = Ed25519PrivateKey.generate()
-    PRIVATE_KEY.write_bytes(
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
-    PRIVATE_KEY.chmod(0o600)  # 持ち主以外は読めないようにする
-    print(f"[{DEVICE}] 鍵ペアを作成しました")
+    save_private_key(Ed25519PrivateKey.generate(), passphrase)
+    print(f"[{DEVICE}] 鍵ペアを作成しました（秘密鍵はパスフレーズで暗号化済み）")
+
+
+_private_key: Ed25519PrivateKey | None = None
 
 
 def load_private_key() -> Ed25519PrivateKey:
+    global _private_key
+    if _private_key is not None:
+        return _private_key
     if not PRIVATE_KEY.exists():
         sys.exit(f"[{DEVICE}] 秘密鍵がありません。先に keygen を実行してください")
-    return serialization.load_pem_private_key(PRIVATE_KEY.read_bytes(), password=None)
+    data = PRIVATE_KEY.read_bytes()
+    if b"ENCRYPTED" not in data:
+        print(f"[{DEVICE}] 注意: 秘密鍵が暗号化されていません（protect-key で暗号化できます）", file=sys.stderr)
+        _private_key = serialization.load_pem_private_key(data, password=None)
+        return _private_key
+    phrase = os.environ.get("KEY_PASSPHRASE") or getpass.getpass(f"[{DEVICE}] 鍵のパスフレーズ: ")
+    try:
+        _private_key = serialization.load_pem_private_key(data, password=phrase.encode())
+    except ValueError:
+        sys.exit(f"[{DEVICE}] パスフレーズが違います")
+    return _private_key
+
+
+def cmd_protect_key() -> None:
+    if not PRIVATE_KEY.exists():
+        sys.exit(f"[{DEVICE}] 秘密鍵がありません")
+    if b"ENCRYPTED" in PRIVATE_KEY.read_bytes():
+        sys.exit(f"[{DEVICE}] 秘密鍵はすでに暗号化されています")
+    key = serialization.load_pem_private_key(PRIVATE_KEY.read_bytes(), password=None)
+    save_private_key(key, new_passphrase())
+    print(f"[{DEVICE}] 秘密鍵をパスフレーズで暗号化しました（鍵そのものは同じなので、登録し直す必要はありません）")
 
 
 def cmd_register(username: str, device_name: str) -> None:
@@ -256,6 +317,7 @@ def cmd_audit(limit: str = "30") -> None:
 
 COMMANDS = {
     "keygen": (cmd_keygen, 0),
+    "protect-key": (cmd_protect_key, 0),
     "register": (cmd_register, 2),
     "login": (cmd_login, 0),
     "me": (cmd_me, 0),

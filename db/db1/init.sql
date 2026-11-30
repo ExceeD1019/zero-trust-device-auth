@@ -47,6 +47,13 @@ CREATE TABLE sessions (
     expires_at        TIMESTAMPTZ NOT NULL
 );
 
+-- 使用済みの「端末の証明」（同じ証明の再送を防ぐ）。期限が過ぎたものは消してよい
+CREATE TABLE request_proofs (
+    jti        TEXT PRIMARY KEY,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX request_proofs_expires ON request_proofs (expires_at);
+
 -- 監査ログ（誰が・どこから・何をして・結果どうだったか）
 CREATE TABLE audit_logs (
     id        BIGSERIAL PRIMARY KEY,
