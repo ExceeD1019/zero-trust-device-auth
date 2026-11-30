@@ -8,3 +8,5 @@ keys/
 
 client/out/
 vpn/data/
+audit-anchors.log
+certs/

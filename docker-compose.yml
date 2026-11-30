@@ -48,10 +48,12 @@ x-client: &client
   build: ./client
   profiles: ["tools"]
   environment:
-    API_URL: http://nginx
+    API_URL: https://nginx
+    CA_FILE: /certs/ca.crt    # nginx の証明書を確かめるための、ローカルCAの証明書
   volumes:
     - ./client/keys:/keys   # 秘密鍵はここ（Gitには上げない）
     - ./client/out:/out     # DB2の閲覧画像の保存先
+    - ./certs/ca.crt:/certs/ca.crt:ro
 
 services:
   # 入口。社内・社外どちらのネットワークからも届き、APIへ中継する
@@ -60,8 +62,11 @@ services:
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./web:/usr/share/nginx/html:ro   # Web版の端末クライアント
+      - ./certs/server.crt:/etc/nginx/certs/server.crt:ro   # scripts/gen-certs.sh で作る
+      - ./certs/server.key:/etc/nginx/certs/server.key:ro
     ports:
-      - "8080:80"   # PCのブラウザから見る用（社内の範囲外なので社外扱いになる）
+      - "8443:443"  # PCのブラウザから見る用 https://localhost:8443 （社内の範囲外なので社外扱いになる）
+      - "8080:80"   # http で来たら https に転送するだけ
     # VPN利用者への返りの通信を VPNゲートウェイに向けるルートを足してから起動する
     cap_add: [NET_ADMIN]
     entrypoint: ["/bin/sh", "-c", "ip route replace 10.13.13.0/24 via 172.30.1.20 && exec /docker-entrypoint.sh nginx -g 'daemon off;'"]
@@ -77,7 +82,8 @@ services:
   api:
     build: ./api
     environment:
-      DB1_DSN: postgresql://app:${DB1_PASSWORD}@db1:5432/business
+      # DB1にはスーパーユーザーではなく、必要な権限だけの api ユーザーでつなぐ（監査ログは読む・追記するだけ）
+      DB1_DSN: postgresql://api:${DB1_API_PASSWORD}@db1:5432/business
       # DB2は2台（db2 / db2b）。どちらがプライマリかは状況で変わるので、両方を書いて接続時に選ばせる
       #   閲覧: 複製（standby）を優先。複製が落ちていればプライマリで読む
       #   書き込み: 書き込めるノード（read-write）だけ。フェイルオーバー後も設定変更なしで新しいプライマリにつながる
@@ -121,9 +127,13 @@ services:
       POSTGRES_PASSWORD: ${DB1_PASSWORD}
       POSTGRES_DB: business
       GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD}
+      DB1_API_PASSWORD: ${DB1_API_PASSWORD}
     volumes:
+      # 初回だけ、ファイル名の順に実行される
       - ./db/db1/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-      - ./db/db1/zz-grafana.sh:/docker-entrypoint-initdb.d/zz-grafana.sh:ro   # Grafana用の読み取り専用ユーザー
+      - ./db/db1/audit-chain.sql:/docker-entrypoint-initdb.d/zz1-audit-chain.sql:ro   # 監査ログの改ざん防止
+      - ./db/db1/zz-api-role.sh:/docker-entrypoint-initdb.d/zz2-api-role.sh:ro        # API用のユーザー
+      - ./db/db1/zz-grafana.sh:/docker-entrypoint-initdb.d/zz3-grafana.sh:ro          # Grafana用の読み取り専用ユーザー
       - db1-data:/var/lib/postgresql/data
     networks: [backend]
     healthcheck:
@@ -203,11 +213,13 @@ services:
     networks: [outside]
     cap_add: [NET_ADMIN]
     environment:
-      API_URL: http://172.30.1.10   # 社内側の入口。VPNを通らないと届かない
+      API_URL: https://172.30.1.10   # 社内側の入口。VPNを通らないと届かない
+      CA_FILE: /certs/ca.crt
     volumes:
       - ./client/keys:/keys
       - ./client/out:/out
       - ./vpn/data/peers:/vpn:ro
+      - ./certs/ca.crt:/certs/ca.crt:ro
 
 volumes:
   grafana-data:

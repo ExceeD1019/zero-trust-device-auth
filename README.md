@@ -33,7 +33,7 @@
                    \                                     /
                     └──────────▶  nginx  ◀──────────────┘   ← 入口はここだけ
                                172.30.1.10 ◀─────┐
-                                    │            │ nginxの80番だけ通す
+                                    │            │ nginxの443番だけ通す
                                     │       VPNゲートウェイ（WireGuard）◀══ 暗号化トンネル ══ 端末（remote-vpn コンテナ）
                                     │                                                         VPN内IP 10.13.13.x
                                     │  接続元IPを X-Real-IP に入れて中継
@@ -109,7 +109,7 @@
 
 - VPNに入るには、**WireGuardの鍵（VPNの端末登録）と、この端末の鍵（アプリの端末登録）の両方**が必要。VPNは「どこからつないでいるか」を変えるだけで、アプリの認証は省略しない
 - VPN利用者は**NATせず**、端末ごとのVPN内IPのままnginxに届く。監査ログを見れば、どのVPN端末からの操作かがわかる
-- VPNゲートウェイは、トンネルから来た通信を **nginx の80番だけ**に通す（`iptables` の FORWARD を既定で拒否）。VPNに入れても、社内の他のサーバーやDBには届かない
+- VPNゲートウェイは、トンネルから来た通信を **nginx の443番（HTTPS）だけ**に通す（`iptables` の FORWARD を既定で拒否）。VPNに入れても、社内の他のサーバーやDBには届かない
 - VPNの端末を削除すると、その場でVPNに入れなくなる。VPN経由（鍵だけ）で取ったトークンは、VPNを切って社外から使うとパスワード付きの再ログインを求められる
 
 ## 監査ログのダッシュボード（Grafana）
@@ -121,6 +121,7 @@
 | パネル | わかること |
 |---|---|
 | 操作の総数・拒否・ログイン失敗・VPN経由 | 期間内の件数。拒否や失敗が急に増えたら要確認 |
+| 改ざんチェック | 監査ログのハッシュチェーンを全件検査。「異常なし」でなければ書き換え・削除の形跡がある |
 | 結果別の推移 | 許可・拒否・失敗の時間ごとの変化 |
 | 接続元別 | 社内・社外・VPNの割合（VPNは接続元IP `10.13.13.x` で区別） |
 | ログイン失敗が多い接続元 | 同じIPから失敗が続いていれば、総当たりや盗んだ鍵の悪用を疑う |
@@ -155,6 +156,36 @@ db2 が故障     db2 ✕               db2b (複製)      … 閲覧は続く�
 db2 を戻す     db2 (複製) ◀══ db2b (プライマリ)    … 役割が入れ替わった状態で2台に戻る
 ```
 
+## 監査ログの改ざん防止
+
+監査ログは、**APIが乗っ取られても、DBの管理者権限を奪われても、書き換えたら分かる**ようにしている。
+
+| 守り | 内容 | 防げる相手 |
+|---|---|---|
+| APIのDBユーザーを分ける | APIはスーパーユーザーではなく `api` ユーザーでつなぐ。監査ログには SELECT と INSERT しかできない | APIの乗っ取り |
+| 追記専用 | UPDATE・DELETE・TRUNCATE をトリガーで拒否。日時・id も書き込み時にDBが決める（過去の日時で書き込めない） | うっかり・普通の操作 |
+| ハッシュチェーン | 各行に「1つ前の行のハッシュ＋自分の内容」の SHA-256 を付ける。1行でも書き換えたり消したりすると、つながりが切れる | トリガーを外して書き換える人 |
+| DBの外の控え | `scripts/audit-verify.sh` が、チェーンの末尾のハッシュをDBの外（`audit-anchors.log`）に控え、次回照合する | チェーンを全部つなぎ直す人 |
+
+```bash
+scripts/audit-verify.sh    # チェーンの検査 → 控えとの照合 → 今の末尾を控える（NG なら終了コード 1）
+```
+
+- Grafana のダッシュボードにも「改ざんチェック」を表示している（0 なら異常なし）
+- 本番では、控えを別のサーバーや書き換えできないストレージ（WORM）、SIEM に送る。このデモではローカルのファイル
+- 既存のDBに後から入れるとき：`docker compose exec -T db1 psql -U app -d business < db/db1/audit-chain.sql` と `docker compose exec -T db1 bash < db/db1/zz-api-role.sh`（`.env` に `DB1_API_PASSWORD` を足してから）
+
+## HTTPS
+
+nginx の入口はすべて HTTPS（`https://localhost:8443`、コンテナからは `https://nginx`、VPN からは `https://172.30.1.10`）。
+
+- 証明書は自分専用のローカルCAで発行（`scripts/gen-certs.sh`）。CAには**名前の制約（nameConstraints）**を付け、このデモの名前とIP以外の証明書は作れない
+- TLS 1.2 / 1.3 のみ（1.0 / 1.1 は拒否）。HTTP/2 対応
+- HTTP（80番）は HTTPS へ転送するだけで、中身は返さない
+- CLI・VPN端末・Cloudflare トンネルは、ローカルCAで nginx の証明書を**検証してから**つなぐ（検証を省略しない）
+- HSTS（以後HTTPSを強制）は、localhost 以外の名前で来たときだけ付ける。ブラウザの HSTS はポートを区別しないため、localhost に付けるとこのPCの他の開発環境まで HTTPS を強制してしまう
+- nginx より内側（API・DB・Grafana の通信）は、外とつながらない内部ネットワークだけを通るので平文のまま。本番では内部も暗号化（mTLS など）を検討する
+
 ## 技術スタック
 
 | 役割 | 技術 |
@@ -180,9 +211,19 @@ db2 を戻す     db2 (複製) ◀══ db2b (プライマリ)    … 役割が
 ### 2. 起動
 ```bash
 cp .env.example .env        # .env のパスワードを好きな値に変える
+scripts/gen-certs.sh        # HTTPS用の証明書（ローカルCA＋nginxの証明書）を certs/ に作る
 docker compose up -d --build
-docker compose ps           # nginx / api / db1 / db2 が動いていればOK
+docker compose ps           # nginx / api / db1 / db2 / db2b / vpn / grafana が動いていればOK
 ```
+
+PCのブラウザで証明書の警告を出さないようにするには、作ったCAを信頼させる（このPCのユーザーだけに入る。管理者権限は不要）：
+
+```powershell
+certutil -user -addstore Root certs\ca.crt                    # 入れる
+certutil -user -delstore Root "Device Auth Demo Local CA"   # 外す
+```
+
+このCAは名前の制約つきで、`localhost`・`nginx`・`127.x.x.x`・`172.30.x.x` 以外の証明書は作れない。万一CAの鍵が漏れても、他のサイトのなりすましには使えない。
 
 ### 3. ユーザーを作る（サーバー側）
 ```bash
@@ -256,15 +297,16 @@ docker compose run --rm -e DEVICE=alice office audit                        # �
 
 ### 6. Web版クライアント（ブラウザ・スマホ）
 
-ブラウザで http://localhost:8080/ を開くと、Web版の端末クライアントが使える（PCのブラウザは社外扱い）。
+ブラウザで https://localhost:8443/ を開くと、Web版の端末クライアントが使える（PCのブラウザは社外扱い）。http://localhost:8080/ で開いても https に転送される。
 鍵の作成 → 公開鍵の登録 → ログイン → DB1/DB2の操作 → 権限管理まで、画面から操作できる。
 登録した端末は承認待ちになる。本人の承認済みの端末（「状態」タブの「自分の端末」）か、管理者（「管理」タブの「承認待ちの端末」）が承認すると、ログインできるようになる。
 
 スマホから試すときは、Cloudflare の一時トンネルで公開する。**トンネルは必ず社外ネットワーク側に置く**（社内側に置くと、インターネットからのアクセスがすべて社内扱いになってしまう）。
 
 ```bash
-docker run -d --name demo-tunnel --network device-auth_outside \
-  cloudflare/cloudflared:2024.12.2 tunnel --no-autoupdate --url http://nginx:80
+docker run -d --name demo-tunnel --network device-auth_outside -v "$(pwd)/certs/ca.crt:/ca.crt:ro" \
+  cloudflare/cloudflared:2024.12.2 tunnel --no-autoupdate \
+  --url https://nginx:443 --origin-ca-pool /ca.crt --origin-server-name nginx   # トンネル→nginx もHTTPS（CAで検証）
 docker logs demo-tunnel 2>&1 | grep trycloudflare.com   # 表示されたURLの /app/ をスマホで開く
 docker rm -f demo-tunnel                                  # 確認が終わったら必ず止める
 ```
@@ -370,7 +412,7 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 ### VPN（WireGuard）
 - **NATせずにルーティング**している。NATするとVPN利用者が全員ゲートウェイのIPに見え、監査ログで区別できなくなるため。代わりに nginx に「`10.13.13.0/24` への返りはVPNゲートウェイへ」というルートを足している
 - WireGuard は端末ごとに使ってよいVPN内IPを1つ（`/32`）に決めている（cryptokey routing）。他の端末のIPを名乗ったパケットはゲートウェイが捨てるので、VPN内でIPを偽装して別人のふりはできない
-- 端末側の設定は**スプリットトンネル**（nginx 宛ての通信だけVPNに流す）。ゲートウェイ側でも nginx の80番以外は転送しないので、端末の設定を書き換えて社内の他のサーバーを狙っても届かない
+- 端末側の設定は**スプリットトンネル**（nginx 宛ての通信だけVPNに流す）。ゲートウェイ側でも nginx の443番以外は転送しないので、端末の設定を書き換えて社内の他のサーバーを狙っても届かない
 - 簡単のため、端末用の WireGuard の鍵はゲートウェイ側で作っている。本番なら、端末の中で鍵を作って公開鍵だけ登録する（アプリの端末鍵と同じ考え方）
 - 社外ネットワークから社内側の入口IP（`172.30.1.10`）を直接叩くと、Dockerのホスト経由で届く。ただしゲートウェイの `172.30.1.1` から来たように見えるので、社外扱いになる（PCのブラウザと同じ）。社外から「社内」と判定される道はVPNだけ
 
@@ -412,6 +454,7 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 - 管理者は API・CLI（`audit`）・Web画面の「管理」タブから閲覧できる
 - 端末登録・ログイン（成功/失敗）・権限の付与/剥奪・DB2へのアクセス（許可/拒否）を、誰が・どの端末で・どこから・何をして・結果どうだったか、で記録する
 - 業務の処理とは別のDB接続で書くので、処理が失敗しても「拒否された」という記録は残る
+- 改ざん防止は「監査ログの改ざん防止」の節を参照
 
 ## 確認済みのテスト（ステップ3）
 
@@ -427,7 +470,7 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | 社外から画像で閲覧 | 成功（透かしに閲覧者名と日時が入る） |
 | 社外の端末が `X-Real-IP` で社内のIPを名乗る | 社外と判定される |
 | 社外の端末から nginx を飛ばして API に直接つなぐ | 届かない |
-| PCのブラウザ（`localhost:8080`）から | 社外と判定される |
+| PCのブラウザ（`localhost:8443`）から | 社外と判定される |
 | 管理者が自分の `admin` を外す | 400 |
 | `db2_editor` を剥奪 → 次の操作 | 403（再ログインなしで即反映） |
 | DB2 の閲覧用DBユーザーで DELETE | DB が拒否（permission denied） |
@@ -504,6 +547,28 @@ docker compose down -v     # 停止＋DBのデータも消す（init.sql を変�
 | 存在しないユーザー名で6回 | 5回目まで 401、6回目から 429（実在するユーザーと同じ動き） |
 | 1つのIPからログインを40回連打 | 最初の11回だけ通り、残りは nginx が 429 |
 | Web画面：登録 → 承認待ちでログイン失敗 → 別のブラウザから承認 → ログイン → 失効 | 承認待ちでは案内つきのエラー。失効させると、その端末は次の操作でログイン画面に戻る |
+
+### 監査ログの改ざん防止
+| ケース | 結果 |
+|---|---|
+| 既存の監査ログに後からハッシュを付ける | 全行につながり、検査OK |
+| `api` ユーザーで UPDATE / DELETE / TRUNCATE | permission denied |
+| スーパーユーザーで UPDATE / DELETE / TRUNCATE | トリガーが拒否（append-only） |
+| 過去の日時を指定して書き込む | 日時はDBが現在時刻で上書き |
+| トリガーを外して「拒否」を「許可」に書き換え | 検査で `row modified` |
+| さらにその行のハッシュも計算し直す | 次の行で `chain broken` |
+| 書き換えた行から後ろのチェーンを全部つなぎ直す | チェーン検査はすり抜けるが、DBの外の控えと一致せず NG |
+| 40件を同時に書き込む | チェーンの順番は崩れず、検査OK |
+| 新しくDBを作る | 初期化スクリプトが順に動き、最初の行からチェーンがつながる |
+
+### HTTPS
+| ケース | 結果 |
+|---|---|
+| CLI（社内・社外）、VPN端末、Web画面（`http://localhost:8080` で開く） | すべて HTTPS で動く（Web は https://localhost:8443 に転送） |
+| ローカルCAで検証して接続 | 成功（HTTP/2） |
+| CAなし・証明書にない名前で接続 | 検証エラーで接続しない |
+| TLS 1.0 / 1.1 で接続 | 拒否（1.2 / 1.3 のみ） |
+| 盗んだCAの鍵で `bank.example` の証明書を作る | 名前の制約に違反し、検証で拒否 |
 
 <details><summary>ステップ2のテスト</summary>
 

@@ -27,7 +27,7 @@
       "gridPos": {
         "x": 0,
         "y": 0,
-        "w": 6,
+        "w": 5,
         "h": 4
       },
       "targets": [
@@ -76,9 +76,9 @@
         "uid": "audit-db"
       },
       "gridPos": {
-        "x": 6,
+        "x": 5,
         "y": 0,
-        "w": 6,
+        "w": 5,
         "h": 4
       },
       "targets": [
@@ -127,9 +127,9 @@
         "uid": "audit-db"
       },
       "gridPos": {
-        "x": 12,
+        "x": 10,
         "y": 0,
-        "w": 6,
+        "w": 5,
         "h": 4
       },
       "targets": [
@@ -178,9 +178,9 @@
         "uid": "audit-db"
       },
       "gridPos": {
-        "x": 18,
+        "x": 15,
         "y": 0,
-        "w": 6,
+        "w": 5,
         "h": 4
       },
       "targets": [
@@ -221,6 +221,80 @@
     },
     {
       "id": 5,
+      "type": "stat",
+      "title": "改ざんチェック",
+      "description": "監査ログのハッシュチェーンを検査（期間に関係なく全件）。0 なら書き換え・削除の形跡なし",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "audit-db"
+      },
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "audit-db"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT count(*) AS \"問題のある行\" FROM audit_verify()"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "異常なし",
+                  "index": 0
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 6,
       "type": "timeseries",
       "title": "結果別の推移",
       "description": "一定時間ごとの操作数を、許可・拒否・失敗に分けて表示",
@@ -318,7 +392,7 @@
       "interval": "1m"
     },
     {
-      "id": 6,
+      "id": 7,
       "type": "piechart",
       "title": "接続元別",
       "description": "サーバーが接続元IPから判定したネットワーク（VPNは社内扱い）",
@@ -415,7 +489,7 @@
       }
     },
     {
-      "id": 7,
+      "id": 8,
       "type": "barchart",
       "title": "操作の種類",
       "description": "",
@@ -461,7 +535,7 @@
       }
     },
     {
-      "id": 8,
+      "id": 9,
       "type": "table",
       "title": "ログイン失敗が多い接続元",
       "description": "同じIPから失敗が続いていれば、総当たりや盗んだ鍵の悪用を疑う",
@@ -490,7 +564,7 @@
       ]
     },
     {
-      "id": 9,
+      "id": 10,
       "type": "table",
       "title": "拒否・失敗の一覧（新しい順）",
       "description": "",
@@ -560,7 +634,7 @@
       }
     },
     {
-      "id": 10,
+      "id": 11,
       "type": "table",
       "title": "DB2（機密）へのアクセス",
       "description": "閲覧（画像）・文字取得・編集・申請と承認。via request:N は申請の許可で編集したもの",

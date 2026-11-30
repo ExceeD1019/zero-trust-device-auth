@@ -38,6 +38,7 @@ import base64
 import getpass
 import json
 import os
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -46,7 +47,9 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-API_URL = os.environ.get("API_URL", "http://nginx")
+API_URL = os.environ.get("API_URL", "https://nginx")
+# nginx の証明書は、ローカルCA（CA_FILE）で検証する。検証を省略（verify=False 相当）はしない
+TLS = ssl.create_default_context(cafile=os.environ.get("CA_FILE"))
 DEVICE = os.environ.get("DEVICE", "default")
 KEY_DIR = Path(os.environ.get("KEY_DIR", "/keys")) / DEVICE
 OUT_DIR = Path(os.environ.get("OUT_DIR", "/out"))
@@ -63,7 +66,7 @@ def call(method: str, path: str, body: dict | None = None, token: str | None = N
         req.add_header("Authorization", f"Bearer {token}")
     data = json.dumps(body).encode() if body is not None else None
     try:
-        with urllib.request.urlopen(req, data, timeout=10) as res:
+        with urllib.request.urlopen(req, data, timeout=10, context=TLS) as res:
             content = res.read()
             return content if raw else json.loads(content)
     except urllib.error.HTTPError as e:

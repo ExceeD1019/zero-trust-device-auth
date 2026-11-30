@@ -26,11 +26,11 @@ for pub in "$DATA"/peers/*.pub; do
   wg set wg0 peer "$(cat "$pub")" allowed-ips "$(cat "${pub%.pub}.ip")/32"
 done
 
-# 転送ルール：VPNから先は nginx の80番だけ。それ以外（DB・APIの直接アクセスなど）は落とす
+# 転送ルール：VPNから先は nginx の443番（HTTPS）だけ。それ以外（DB・APIの直接アクセスなど）は落とす
 iptables -P FORWARD DROP
 iptables -F FORWARD
 iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -A FORWARD -i wg0 -d "$NGINX_IP" -p tcp --dport 80 -j ACCEPT
+iptables -A FORWARD -i wg0 -d "$NGINX_IP" -p tcp --dport 443 -j ACCEPT
 iptables -A FORWARD -i wg0 -j LOG --log-prefix "vpn-drop: " 2>/dev/null || true
 
 echo "VPN gateway ready: $(cat "$DATA/server.pub") / $(ls "$DATA"/peers/*.pub 2>/dev/null | wc -l) peer(s)"
