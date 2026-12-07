@@ -134,7 +134,7 @@ services:
   #   docker compose --profile tunnel rm -sf tunnel   … 使い終わったら必ず止める
   # IPを固定し、nginx はこのIPから来たときだけ CF-Connecting-IP（スマホの本当のIP）を信用する
   tunnel:
-    image: cloudflare/cloudflared:2026.11.0@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
     profiles: ["tunnel"]
     command: tunnel --no-autoupdate --url https://nginx:443 --origin-ca-pool /ca.crt --origin-server-name nginx
     volumes:
